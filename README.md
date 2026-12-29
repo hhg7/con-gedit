@@ -9,6 +9,11 @@ gedit 48.1 for Ubuntu 26.04, with code folding and code completion.
   the members, with their signatures and documentation. The Code Completion
   plugin asks a language server: `pylsp` for Python, `clangd` for C and C++, and
   `jdtls` for Java.
+- **Perl documentation.** `use St` lists the installed modules, `LWP::UserAgent->`
+  and `$object->` list methods, and the third letter of a function that the
+  program imports lists the functions. The documentation shows beside the list,
+  and under a module or function that the pointer rests on. The plugin reads the
+  files of the modules of the `perl` in `$PATH`; it never runs them.
 
 | View menu | Shortcut |
 |---|---|
@@ -31,9 +36,9 @@ plugin on. Both ask for your password. `INSTALL.md` has the extra steps for Java
 |---|---|
 | `gedit-48.1/debian/patches/0001-code-folding.patch` | folding |
 | `gedit-48.1/debian/patches/0002-code-completion.patch` | the Code Completion plugin |
-| `libgedit-gtksourceview-299.5.0/debian/patches/` | four changes to gedit's text library that these need |
+| `libgedit-gtksourceview-299.5.0/debian/patches/` | five changes to gedit's text library that these need |
 | `*.orig.tar.*`, `*.dsc`, `*.debian.tar.xz` | the sources as Ubuntu ships them |
-| `tests/` | unit and interface tests; the header of `gui.sh` says how to run them |
+| `tests/` | unit and interface tests; the headers of `gui.sh` and `perl-server.t` say how to run them |
 
 ## License
 

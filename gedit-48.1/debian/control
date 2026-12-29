@@ -37,14 +37,14 @@ Homepage: https://gedit-text-editor.org/
 Package: gedit
 Architecture: any
 Depends: gedit-common (<< ${gnome:NextVersion}),
-         libgedit-gtksourceview-300-3 (>= 299.5.0-4+local3),
+         libgedit-gtksourceview-300-3 (>= 299.5.0-4+local4),
          gedit-common (>= ${gnome:Version}),
          gsettings-desktop-schemas,
          iso-codes,
          ${gir:Depends},
          ${misc:Depends},
          ${shlibs:Depends}
-Recommends: clangd, gir1.2-gtk-3.0, python3-gi, python3-pylsp, yelp, zenity
+Recommends: clangd, gir1.2-gtk-3.0, perl, python3-gi, python3-pylsp, yelp, zenity
 Breaks: gedit-plugin-text-size (<< 48),
         python3-gi (<< 3.52),
 Replaces: gedit-plugin-text-size (<< 48)

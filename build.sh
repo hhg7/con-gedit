@@ -7,8 +7,9 @@
 #
 # It also has a plugin, Code Completion, that lists the members of an object
 # while you type, in Python (with pylsp), C and C++ (clangd) and Java (jdtls,
-# which is not in Ubuntu; see INSTALL.md). install.sh turns the
-# plugin on.
+# which is not in Ubuntu; see INSTALL.md). In Perl it lists modules, what they
+# export and their methods, and shows their documentation, also under the pointer.
+# install.sh turns the plugin on.
 #
 # Sources: gedit 48.1-9build1 and libgedit-gtksourceview 299.5.0-4, the versions
 # Ubuntu 26.04 ships, fetched from
@@ -20,13 +21,15 @@
 # 0001-search-invisible-text.patch, which makes Find and Replace look into
 # collapsed lines, 0002-gutter-skip-hidden-lines.patch, which keeps scrolling
 # past large collapsed blocks quick, and 0003-classes-for-folding.patch, which
-# tells brackets in comments and strings from those in code, and
-# 0004-taller-completion-list.patch.
+# tells brackets in comments and strings from those in code,
+# 0004-taller-completion-list.patch, and 0005-details-on-screen.patch, which
+# keeps long documentation from going past the bottom of the screen.
 #
 # The packages are held afterwards so that apt does not replace them. If Ubuntu
 # ships a newer gedit, unhold them, then move the patches onto the new sources.
 #
-# tests/gui.sh tests the result; its header says how.
+# tests/gui.sh tests the result, and tests/perl-server.t the part that reads
+# Perl modules; their headers say how.
 set -euo pipefail
 cd "$(dirname "$0")"
 

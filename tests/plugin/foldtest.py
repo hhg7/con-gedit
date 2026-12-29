@@ -710,6 +710,118 @@ class Test:
 		print(f"40000 lines: the list came after {(GLib.get_monotonic_time() - t) / 1e6 - .4:.1f} s, longest stall {worst / 1000:.0f} ms")
 		self.check("a list", len(self.listed()) > 60, True)
 
+	# -- Perl ------------------------------------------------------------------
+
+	def set_perl(self, text):
+		"""With the modules of perl/lib, which are read and not run."""
+		self.set(f"use lib '{os.environ['T']}/perl/lib';\n{text}", "perl")
+
+	def point(self, line, column, dx=3, dy=0):
+		"""Moves the pointer to a character."""
+		r = self.view.get_iter_location(self.doc.get_iter_at_line_offset(line - 1, column))
+		x, y = self.view.buffer_to_window_coords(Gtk.TextWindowType.TEXT, r.x + dx, r.y + r.height // 2 + dy)
+		self.xdotool("mousemove", *map(str, self.screen_xy(Gtk.TextWindowType.TEXT, x, y)))
+
+	def wait_for_details(self):
+		for i in range(100):
+			yield 100
+			if self.windows()[1]:
+				break
+		yield 200
+
+	def test_perl_modules(self):
+		self.set_perl("\n\n"); yield STEP * 2
+		self.go(2); self.write("use Zo"); yield from self.wait_for_list()
+		self.check("modules", self.listed(), ["Zoo::Night", "Zoo::Tools"])
+		self.key("Down"); yield STEP * 2
+		signature, text = self.details() or ("", "")
+		self.check("the documentation", (signature, text[:33]), ("package Zoo::Tools 1.02;", "NAME\n  Zoo::Tools - Tools for a z"))
+		self.shot("perl-modules")
+		self.key("Return"); yield STEP * 2
+		self.check("Enter inserts", (self.line(2), self.listed()), ("use Zoo::Tools", []))
+		self.key("BackSpace", "BackSpace", "BackSpace", "BackSpace", "BackSpace"); self.write("Too"); yield from self.wait_for_list()
+		self.check("the second part of a name", self.listed(), ["Tools"])
+		self.key("Tab"); self.write(";"); self.key("Return"); yield STEP * 2
+		self.check("Tab inserts", self.text().split("\n")[1:3], ["use Zoo::Tools;", ""])
+		self.write("use strict"); yield STEP * 4
+		self.check("a complete name closes the list", self.listed(), [])
+		self.write(";"); self.key("Return"); self.write("use 5.0"); yield STEP * 4
+		self.check("a version", self.listed(), [])
+
+	def test_perl_functions(self):
+		self.set_perl("use Zoo::Tools ':all';\n# note\nmy $x = 'a string';\n\n"); yield STEP * 2
+		self.go(5); self.write("fe"); yield STEP * 6
+		self.check("two letters", self.listed(), [])
+		self.write("e"); yield from self.wait_for_list()
+		self.check("three letters", (self.listed(), (self.details() or [""])[0]), (["feed_lions"], "Zoo::Tools::feed_lions"))
+		self.check("a table", "    kg      Meat & bones\n" in self.details()[1], True)
+		self.shot("perl-functions")
+		self.key("Return"); self.write("(cou"); yield from self.wait_for_list()
+		self.check("in brackets", (self.line(5), self.listed()), ("feed_lions(cou", ["count_cages"]))
+		self.key("Escape"); self.write("nt); $x->"); yield STEP * 6
+		self.check("an unknown object", self.listed(), [])
+		for line, column, text in (3, 6, " fee"), (4, 17, " fee"), (5, 0, "$fee"), (5, 0, "sub fee"), (5, 0, "$x->{fee"), (5, 0, "$h{fee"):
+			self.go(line, column); self.write(text); yield STEP * 5
+			self.check(f"line {line} {text!r}", self.listed(), [])
+			self.key("Escape"); yield STEP
+		self.doc.set_text(f"use lib '{os.environ['T']}/perl/lib';\nuse Zoo::Night;\n\n"); yield STEP
+		self.go(3); self.write("Zoo::Night->"); yield from self.wait_for_list()
+		self.check("methods", self.listed(), ["close_gate", "lock_up", "new", "open_gate"])
+		self.key("Escape"); self.write("new; fee"); self.key("ctrl+space"); yield STEP * 6
+		self.check("only what is imported", self.listed(), [])
+		self.set_perl("use Zoo::Tools ':all';\n" + "\n" * 50); yield STEP * 2
+		self.go(50); self.view.scroll_to_cursor(); self.write("fee"); yield from self.wait_for_list()
+		window = self.windows()[1]
+		self.check("the details end on the screen", window and window.get_position()[1] + window.get_size()[1] <= 700, True)
+		self.shot("perl-bottom")
+
+	def test_perl_hover(self):
+		self.set_perl("use Zoo::Tools ':all';\n\tfeed_lions(1); 'feed_lions'; # feed_lions\n\nnew(1);\n" + "\n" * 40 + "feed_lions(1);\n"); yield STEP * 2
+		self.doc.set_modified(False)
+		self.point(3, 5); yield from self.wait_for_details()
+		self.check("a function", (self.details() or [""])[0], "Zoo::Tools::feed_lions")
+		self.shot("perl-hover")
+		window = self.windows()[1]
+		word = self.view.get_iter_location(self.doc.get_iter_at_line_offset(2, 1))
+		x, y = self.screen_xy(Gtk.TextWindowType.TEXT, *self.view.buffer_to_window_coords(Gtk.TextWindowType.TEXT, word.x, word.y + word.height))
+		self.check("it is under the word", window.get_position(), (x, y))
+		yield STEP * 2
+		self.check("it stays when a program takes a screenshot", self.windows()[1], window)
+		self.point(3, 7); yield STEP * 3
+		self.check("it stays while the pointer is on the word", self.windows()[1], window)
+		self.point(3, 5, dy=60); yield STEP * 4
+		self.check("it stays while the pointer is in it", self.windows()[1], window)
+		self.key("Shift_L"); yield STEP
+		self.check("it stays when only Shift is pressed", self.windows()[1], window)
+		self.point(20, 0, dx=600); yield STEP * 4
+		self.check("it closes when the pointer leaves", self.windows(), [None, None])
+		self.point(2, 6); yield from self.wait_for_details()
+		self.check("a module", (self.details() or [""])[0], "package Zoo::Tools 1.02;")
+		self.check("under the start of its name", self.windows()[1].get_position()[0], self.screen_xy(Gtk.TextWindowType.TEXT, self.view.buffer_to_window_coords(Gtk.TextWindowType.TEXT, self.view.get_iter_location(self.doc.get_iter_at_line_offset(1, 4)).x, 0)[0], 0)[0])
+		self.go(4); self.write("a"); yield STEP
+		self.check("it closes at a key", self.windows(), [None, None])
+		for line, column in (3, 20), (3, 34), (5, 1), (4, 0):
+			self.point(line, column); yield STEP * 5
+			self.check(f"nothing at line {line}, column {column}", self.windows(), [None, None])
+		self.go(46); self.view.scroll_to_cursor(); yield STEP * 2
+		self.point(46, 4); yield from self.wait_for_details()
+		window = self.windows()[1]
+		self.check("at the bottom of the screen", window is not None, True)
+		if window:
+			(x, y), (w, h) = window.get_position(), window.get_size()
+			line = self.screen_xy(Gtk.TextWindowType.TEXT, 0, self.line_y(46))[1]
+			self.check("it fits, and leaves the word free", (y >= 0, y + h <= 700, line < y or line > y + h), (True, True, True))
+			self.shot("perl-hover-bottom")
+		self.point(46, 2); self.xdotool("click", "5"); yield STEP * 2
+		self.check("it closes when the text scrolls", self.windows(), [None, None])
+		self.go(4); self.view.scroll_to_cursor(); yield STEP
+		self.write("fee"); yield from self.wait_for_list()
+		self.point(2, 6); yield STEP * 5
+		self.check("nothing over a list", (self.details() or [""])[0], "Zoo::Tools::feed_lions")
+		self.key("Escape"); self.point(3, 5); yield from self.wait_for_details()
+		self.doc.set_modified(False); self.act("new-tab"); yield STEP * 2
+		self.check("it closes with its tab", self.windows(), [None, None])
+
 	def test_wrap(self):
 		"""A header that takes several rows: the chevron is on the first, the ellipsis on the last."""
 		self.set("f(" + "word " * 60 + "{\n\ta\n}\nx);\n", "c"); yield STEP

@@ -1,6 +1,8 @@
 Description: List the members of an object while you type
  A plugin, Code Completion, which asks a language server: pylsp for Python,
- clangd for C and C++, jdtls for Java.
+ clangd for C and C++, jdtls for Java. For Perl it has a server of its own, which
+ also lists modules and imported functions. Their documentation shows beside the
+ list, and under a word that the pointer rests on.
 Author: David E. Condon <dcondon@uidaho.edu>
 Forwarded: no
 Last-Update: 2026-12-29
@@ -27,10 +29,14 @@ Last-Update: 2026-12-29
  plugins/docinfo/resources/ui/gedit-docinfo-plugin.ui
 --- a/plugins/codecompletion/__init__.py
 +++ b/plugins/codecompletion/__init__.py
-@@ -0,0 +1,488 @@
+@@ -0,0 +1,539 @@
 +"""Lists the members of an object while you type, as in "text." in Python or "p->" in C.
 +
-+A language server finds them: languages.py says which, lsp.py talks to it. The
++In Perl it also lists modules after "use" and the functions that a program imports, and shows the
++documentation of the one that the pointer rests on (hover.py).
++
++A language server finds them: languages.py says which, lsp.py talks to it, and
++perl-server.pl is the one for Perl. The
 +list, its keys and the window beside it are those of GtkSourceView."""
 +
 +import os
@@ -43,12 +49,13 @@ Last-Update: 2026-12-29
 +gi.require_version("GtkSource", "300")
 +from gi.repository import Gedit, Gio, GLib, GObject, Gtk, GtkSource, Pango
 +
++from .hover import Hover
 +from .languages import LANGUAGES, clean_up
 +from .lsp import Server
 +
 +DETAILS_WIDTH = 80      # characters in a line, as many as docstrings have
 +DETAILS_HEIGHT = 320    # pixels before the documentation scrolls. Chosen by eye.
-+DOCUMENTATION_MAX = 5000 # characters. A guess: some modules document themselves at book length.
++DOCUMENTATION_MAX = 25_000 # characters. A guess: some modules document themselves at book length.
 +
 +# Characters that end a line for GtkTextBuffer or for Python's str.splitlines(), which pylsp uses, but not
 +# for both. The server gets others of the same length, so that it counts lines as GtkTextBuffer does.
@@ -65,6 +72,7 @@ Last-Update: 2026-12-29
 +	5: ("#4a9fe0", BOX), 6: ("#4a9fe0", BOX), 10: ("#4a9fe0", BOX),        # field, variable, property
 +	20: ("#4a9fe0", BOX), 21: ("#4a9fe0", BOX),                            # member of an enum, constant
 +	7: ("#e08e1b", SQUARES), 8: ("#e08e1b", SQUARES), 13: ("#e08e1b", SQUARES), # class, interface, enum
++	9: ("#e08e1b", SQUARES),                                               # module
 +	22: ("#e08e1b", SQUARES), 25: ("#e08e1b", SQUARES),                    # struct, type parameter
 +}
 +CALLABLE = (2, 3, 4)
@@ -138,6 +146,7 @@ Last-Update: 2026-12-29
 +		self.request = None
 +
 +		self.details = Details(self)
++		self.hover = Hover(self, Details(self))
 +		self.properties = {name: self.completion.get_property(name) for name in ("remember-info-visibility", "show-headers")}
 +		self.completion.set_property("remember-info-visibility", True)
 +		self.completion.set_property("show-headers", False)
@@ -152,6 +161,7 @@ Last-Update: 2026-12-29
 +
 +	def remove(self):
 +		self.forget()
++		self.hover.remove()
 +		self.completion.hide()
 +		self.completion.remove_provider(self)
 +		for name, value in self.properties.items():
@@ -250,12 +260,11 @@ Last-Update: 2026-12-29
 +		if self.is_requested(context):
 +			return language.command() is not None
 +		before, word = split_word(self.get_line_before(self.get_iter(context)))
-+		if not is_after_object(before, language.operators) or re.match(r"\s*#\s*include\b", before):
++		if not self.is_open(before, word, language) or re.match(r"\s*#\s*include\b", before):
 +			return False
 +		start = self.get_iter(context)
-+		start.backward_chars(len(word) + 1)
-+		self.buffer.ensure_highlight(start, self.get_iter(context)) # or it may not know the last letters yet
-+		if any(self.buffer.iter_has_context_class(start, name) for name in ("comment", "string")):
++		start.backward_chars(len(word) + (1 if before else 0))
++		if self.is_in_comment_or_string(start):
 +			return False
 +		return language.command() is not None
 +
@@ -278,8 +287,8 @@ Last-Update: 2026-12-29
 +		self.forget()
 +		self.key = key
 +		language = self.get_language()
-+		if is_after_object(before, language.operators) and not was_cut_off:
-+			# Every member, so that this list will do for the letters to come.
++		if self.is_open(before, word, language) and not was_cut_off:
++			# Every member or function, so that this list will do for the letters to come.
 +			at.backward_chars(len(word))
 +			self.asked = ""
 +		else:
@@ -289,7 +298,7 @@ Last-Update: 2026-12-29
 +			return
 +		self.request = self.server.request("textDocument/completion", {
 +			"textDocument": {"uri": self.opened[1]},
-+			"position": {"line": at.get_line(), "character": utf16_length(self.get_line_before(at))},
++			"position": self.get_position(at),
 +			"context": {"triggerKind": 1},
 +		}, self.on_list)
 +
@@ -333,6 +342,39 @@ Last-Update: 2026-12-29
 +		start = at.copy()
 +		start.set_line_offset(0)
 +		return self.get_text(start, at)
++
++	def get_text_before(self, line, units):
++		"""The start of a line, up to a column of the protocol."""
++		end = self.buffer.get_iter_at_line(line)
++		if not end.ends_line():
++			end.forward_to_line_end()
++		text = self.get_line_before(end).encode("utf-16-le", "surrogatepass")[:2 * units]
++		return text.decode("utf-16-le", "replace")
++
++	def get_position(self, at):
++		return {"line": at.get_line(), "character": utf16_length(self.get_line_before(at))}
++
++	def is_open(self, before, word, language):
++		"""Whether the list opens by itself at this word."""
++		return is_after_object(before, language.operators) or any(
++			len(word) >= letters and not word[0].isdigit() and start.match(before) for start, letters in language.words)
++
++	def is_in_comment_or_string(self, at):
++		end = at.copy()
++		end.forward_to_line_end()
++		self.buffer.ensure_highlight(at, end) # or it may not know the last letters yet
++		# The tags are those of the folding (0003-classes-for-folding.patch of libgedit-gtksourceview).
++		# iter_has_context_class() does not know the strings of Perl.
++		tags = [self.buffer.get_tag_table().lookup(f"gtksourceview:fold-classes:{name}") for name in ("comment", "string")]
++		return any(tag is not None and at.has_tag(tag) for tag in tags)
++
++	def is_word(self, char):
++		return is_word(char)
++
++	def can_hover(self):
++		"""Whether a window may open at the pointer: not over a list."""
++		language = self.get_language()
++		return language is not None and language.hover and self.context is None and self.key is None
 +
 +	def forget(self):
 +		"""Drops the list and any request for one."""
@@ -455,7 +497,15 @@ Last-Update: 2026-12-29
 +		self.fill()
 +
 +	def fill(self):
-+		signature, text = describe(self.item, self.provider.buffer.get_language())
++		self.show_text(*describe(self.item, self.provider.buffer.get_language()))
++
++	def show_text(self, signature, text):
++		language = self.provider.buffer.get_language()
++		style = self.text.get_style_context()
++		if language is not None and language.get_id() == "perl": # its documentation has columns
++			style.add_class("monospace")
++		else:
++			style.remove_class("monospace")
 +		buffer = self.signature.get_buffer()
 +		buffer.set_language(self.provider.buffer.get_language())
 +		buffer.set_style_scheme(self.provider.buffer.get_style_scheme())
@@ -478,9 +528,12 @@ Last-Update: 2026-12-29
 +	documentation = item.get("documentation") or ""
 +	if isinstance(documentation, dict):
 +		documentation = documentation.get("value") or ""
-+	documentation = documentation.replace("\xa0", " ").strip()[:DOCUMENTATION_MAX]
-+	name = (item.get("insertText") or item["label"]).strip()
++	documentation = documentation.replace("\xa0", " ").strip("\n").rstrip()[:DOCUMENTATION_MAX]
 +	detail = (item.get("detail") or "").strip()
++	if language is not None and language.get_id() == "perl":
++		return detail or item["label"], documentation # the first line may be indented like the next ones
++	documentation = documentation.strip()
++	name = (item.get("insertText") or item["label"]).strip()
 +
 +	if language is not None and language.get_id().startswith("python"):
 +		# pylsp puts the signatures before the first blank line, and in detail where the item is defined.
@@ -524,12 +577,200 @@ Last-Update: 2026-12-29
 +Module=codecompletion
 +IAge=3
 +Name=Code Completion
-+Description=List the members of an object while you type. Needs pylsp for Python, clangd for C and C++, and jdtls for Java.
++Description=List the members of an object while you type, and the modules and functions of Perl. Needs pylsp for Python, clangd for C and C++, and jdtls for Java.
 +Authors=David E. Condon
 +Copyright=Copyright © 2026 David E. Condon
+--- a/plugins/codecompletion/hover.py
++++ b/plugins/codecompletion/hover.py
+@@ -0,0 +1,185 @@
++"""A window with the documentation of the word that the pointer rests on."""
++
++import re
++
++from gi.repository import Gdk, GLib, Gtk, GtkSource
++
++REST = 500 # ms that the pointer has to rest on a word, as for the tooltips of GTK
++STAY = 300 # ms to move the pointer from the word into the window, to scroll it. Chosen by trying.
++
++MODIFIERS = {Gdk.keyval_from_name(name + side) for name in ("Shift", "Control", "Alt", "Super", "Meta") for side in ("_L", "_R")}
++
++
++class Hover:
++	def __init__(self, provider, details):
++		self.provider = provider
++		self.view = provider.view
++		self.buffer = provider.buffer
++		self.details = details
++		self.at = (0, 0)     # the pointer, in the text window of the view
++		self.range = None    # offsets of the word that the window is for, None = the window does not show
++		self.rest_timer = 0
++		self.hide_timer = 0
++		self.server = None   # that the request went to
++		self.request = None
++		self.window = GtkSource.CompletionInfo(type=Gtk.WindowType.POPUP, border_width=3, attached_to=self.view)
++		self.window.add_events(Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
++		self.window.add(details)
++		self.handlers = [
++			(self.view, self.view.connect("motion-notify-event", self.on_motion)),
++			(self.view, self.view.connect("leave-notify-event", self.on_leave)),
++			(self.view, self.view.connect("key-press-event", self.on_key)),
++			(self.view, self.view.connect("button-press-event", self.on_other_event)),
++			(self.view, self.view.connect("scroll-event", self.on_other_event)),
++			(self.view, self.view.connect("focus-out-event", self.on_other_event)),
++			(self.view, self.view.connect("unmap", self.on_other_event)),
++			(self.window, self.window.connect("enter-notify-event", self.on_enter_window)),
++			(self.window, self.window.connect("leave-notify-event", self.on_leave_window)),
++		]
++
++	def remove(self):
++		self.hide()
++		for source, handler in self.handlers:
++			source.disconnect(handler)
++		self.window.destroy()
++
++	def hide(self):
++		"""Also forgets a window that was to open."""
++		self.stop_timers()
++		if self.request is not None:
++			self.server.cancel(self.request)
++			self.request = None
++		self.range = None
++		self.window.hide()
++
++	def stop_timers(self):
++		for timer in (self.rest_timer, self.hide_timer):
++			if timer:
++				GLib.source_remove(timer)
++		self.rest_timer = self.hide_timer = 0
++
++	def hide_later(self):
++		if self.range is not None and not self.hide_timer:
++			self.hide_timer = GLib.timeout_add(STAY, self.on_hide_timer)
++
++	def get_word(self):
++		"""The start and end of the word at the pointer, or None."""
++		x, y = self.view.window_to_buffer_coords(Gtk.TextWindowType.TEXT, *self.at)
++		over_text, at = self.view.get_iter_at_location(x, y)
++		if not over_text or not self.provider.is_word(at.get_char()):
++			return None
++		start, end = at.copy(), at.copy()
++		while not start.starts_line():
++			start.backward_char()
++			if not self.provider.is_word(start.get_char()):
++				start.forward_char()
++				break
++		while self.provider.is_word(end.get_char()):
++			end.forward_char()
++		return start, end
++
++	def is_pointer_here(self):
++		"""Whether the pointer is on the word that the window is for, or in the window."""
++		_, x, y = self.view.get_display().get_default_seat().get_pointer().get_position()
++		left, top = self.window.get_position()
++		width, height = self.window.get_size()
++		if left <= x < left + width and top <= y < top + height:
++			return True
++		_, left, top = self.view.get_window(Gtk.TextWindowType.TEXT).get_origin()
++		self.at = (x - left, y - top)
++		word = self.get_word()
++		return word is not None and self.range[0] <= word[0].get_offset() < self.range[1]
++
++	# -- events ---------------------------------------------------------------
++
++	def on_motion(self, view, event):
++		if event.window != view.get_window(Gtk.TextWindowType.TEXT) or (event.x, event.y) == self.at:
++			return False
++		self.at = (event.x, event.y)
++		if self.provider.can_hover():
++			word = self.get_word()
++			if self.range is not None and word and self.range[0] <= word[0].get_offset() < self.range[1]:
++				self.stop_timers()
++				return False
++			self.hide_later()
++			if self.rest_timer:
++				GLib.source_remove(self.rest_timer)
++			self.rest_timer = GLib.timeout_add(REST, self.on_rest) if word else 0
++		elif self.range is not None:
++			self.hide()
++		return False
++
++	def on_leave(self, view, event):
++		if self.rest_timer:
++			GLib.source_remove(self.rest_timer)
++			self.rest_timer = 0
++		self.hide_later()
++		return False
++
++	def on_key(self, view, event):
++		if event.keyval not in MODIFIERS:
++			self.hide()
++		return False
++
++	def on_other_event(self, *args):
++		self.hide()
++		return False
++
++	def on_enter_window(self, window, event):
++		self.stop_timers()
++		return False
++
++	def on_leave_window(self, window, event):
++		if event.detail != Gdk.NotifyType.INFERIOR: # not into a widget of the window
++			self.hide_later()
++		return False
++
++	def on_hide_timer(self):
++		self.hide_timer = 0
++		if self.is_pointer_here(): # the pointer was taken for a moment, as by a program that takes a screenshot
++			return GLib.SOURCE_REMOVE
++		rest_timer, self.rest_timer = self.rest_timer, 0 # the pointer may rest on another word by now
++		self.hide()
++		self.rest_timer = rest_timer
++		return GLib.SOURCE_REMOVE
++
++	# -- the documentation ----------------------------------------------------
++
++	def on_rest(self):
++		self.rest_timer = 0
++		word = self.get_word()
++		if word is None or not self.provider.can_hover():
++			return GLib.SOURCE_REMOVE
++		at = word[0]
++		line = self.provider.get_line_before(at)
++		if self.provider.is_in_comment_or_string(at) and not re.match(r"\s*use\s", line): # qw() lists functions
++			return GLib.SOURCE_REMOVE
++		if not self.provider.sync():
++			return GLib.SOURCE_REMOVE
++		if self.request is not None:
++			self.server.cancel(self.request)
++		self.server = self.provider.server
++		self.request = self.server.request("textDocument/hover", {
++			"textDocument": {"uri": self.provider.opened[1]},
++			"position": self.provider.get_position(at),
++		}, lambda result: self.on_result(result, at.get_line(), at.get_offset(), word[1].get_offset()))
++		return GLib.SOURCE_REMOVE
++
++	def on_result(self, result, line, start, end):
++		self.request = None
++		word = self.get_word()
++		if not result or word is None or word[0].get_offset() != start or not self.provider.can_hover():
++			return
++		signature, text = result["contents"]
++		self.stop_timers()
++		self.window.hide()
++		self.details.show_text(signature["value"], text)
++		at = self.buffer.get_iter_at_offset(start)
++		if "range" in result: # "Stats::LikeR" is two words here
++			length = lambda place: len(self.provider.get_text_before(line, result["range"][place]["character"]))
++			first = self.buffer.get_iter_at_line(line).get_offset()
++			start, end = first + length("start"), first + length("end")
++			at = self.buffer.get_iter_at_offset(start)
++		self.range = (start, end)
++		self.window.move_to_iter(self.view, at) # first, or it shows elsewhere for a moment
++		self.window.show()
 --- a/plugins/codecompletion/languages.py
 +++ b/plugins/codecompletion/languages.py
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,111 @@
 +"""Which program knows the members of an object, for each language.
 +
 +To add a language, add an entry to LANGUAGES. Its server must speak the Language
@@ -545,12 +786,14 @@ Last-Update: 2026-12-29
 +
 +
 +class Language:
-+	def __init__(self, lsp_id, command, extension, operators=(".",), settings=None):
++	def __init__(self, lsp_id, command, extension, operators=(".",), settings=None, words=(), hover=False):
 +		self.lsp_id = lsp_id         # the languageId of the protocol
 +		self.command = command       # a function that returns the command line, or None if it is not installed
 +		self.extension = extension   # of the made-up name for a file that is not saved yet
 +		self.operators = operators   # what the members of an object come after
 +		self.settings = settings or {}
++		self.words = words           # (what is before a word, how many of its letters open the list)
++		self.hover = hover           # whether the server describes the word under the pointer
 +
 +
 +def find(program, *args):
@@ -592,6 +835,11 @@ Last-Update: 2026-12-29
 +	return find("jdtls", *args, "-data", jdtls_data)
 +
 +
++def perl():
++	"""The perl of $PATH, whose modules a program gets. The server replaces it if perlbrew has another."""
++	return find("perl", os.path.join(os.path.dirname(os.path.abspath(__file__)), "perl-server.pl"))
++
++
 +def clean_up(command):
 +	"""Removes what a server leaves behind. Call it when the server has ended."""
 +	global jdtls_data
@@ -611,6 +859,13 @@ Last-Update: 2026-12-29
 +# jdtls lists 50 members by default, in no useful order; 0 = all.
 +JDTLS_SETTINGS = {"java": {"completion": {"maxResults": 0}}}
 +
++# Functions open the list at the third letter. At the second, common words such as "my", "if" and "return"
++# would open it for a moment if a program imports many functions, as with "use Stats::LikeR ':all'".
++PERL_WORDS = (
++	(re.compile(r"\s*(?:use|no|require)\s+$"), 1),
++	(re.compile(r".*(?<![$@%])(?<!->)(?<!::)(?<!\bsub )(?<!\bpackage )(?<![\w\]}>]\{)$"), 3), # and not the key of a hash
++)
++
 +C_OPERATORS = (".", "->")
 +CPP_OPERATORS = (".", "->", "::")
 +
@@ -624,11 +879,12 @@ Last-Update: 2026-12-29
 +	"cpphdr": Language("cpp", clangd, ".hpp", CPP_OPERATORS),
 +	"cuda": Language("cuda", clangd, ".cu", CPP_OPERATORS),
 +	"objc": Language("objective-c", clangd, ".m", C_OPERATORS),
++	"perl": Language("perl", perl, ".pl", ("->", "::"), words=PERL_WORDS, hover=True),
 +	"java": Language("java", jdtls, ".java", (".", "::"), JDTLS_SETTINGS),
 +}
 --- a/plugins/codecompletion/lsp.py
 +++ b/plugins/codecompletion/lsp.py
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,178 @@
 +"""A client for one language server, on the main loop of GLib.
 +
 +Protocol: Language Server Protocol 3.17,
@@ -654,6 +910,7 @@ Last-Update: 2026-12-29
 +				"resolveSupport": {"properties": ["documentation", "detail"]},
 +			},
 +		},
++		"hover": {},
 +	},
 +	"workspace": {"configuration": True, "didChangeConfiguration": {}},
 +}
@@ -808,11 +1065,13 @@ Last-Update: 2026-12-29
 +			self._send({"id": message["id"], "result": result})
 --- a/plugins/codecompletion/meson.build
 +++ b/plugins/codecompletion/meson.build
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,17 @@
 +install_data(
 +  '__init__.py',
++  'hover.py',
 +  'languages.py',
 +  'lsp.py',
++  'perl-server.pl',
 +  install_dir: get_option('libdir') / 'gedit/plugins/codecompletion',
 +)
 +
@@ -824,3 +1083,757 @@ Last-Update: 2026-12-29
 +  install: true,
 +  install_dir: get_option('libdir') / 'gedit/plugins',
 +)
+--- a/plugins/codecompletion/perl-server.pl
++++ b/plugins/codecompletion/perl-server.pl
+@@ -0,0 +1,751 @@
++#!/usr/bin/env perl
++# A language server for Perl that knows the installed modules: their names, what they export, their
++# methods, and their documentation. It reads the files and never runs them.
++#
++# Protocol: Language Server Protocol 3.17,
++# https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/
++#
++# usage: perl perl-server.pl, or perl perl-server.pl --show <module> [<function>] to print what it finds.
++# It lists the modules of the perl that runs it. It uses core modules only, and works with perl 5.14.
++
++use strict;
++use warnings;
++use Encode ();
++use File::Basename qw(dirname);
++use Pod::Text;
++use Text::Wrap ();
++
++use constant {
++	WIDTH           => 78,    # characters in a line of the documentation; the window has 80
++	DOCUMENTATION_MAX => 20_000, # characters. A guess: about 400 lines; perldoc has the rest
++	MODULES_AGE     => 30,    # seconds until the folders of @INC are read again, which takes 0.1 s here
++	ISA_DEPTH       => 10,    # how far up to look for inherited methods. A guess.
++	# CompletionItemKind of the protocol
++	KIND_METHOD     => 2,
++	KIND_FUNCTION   => 3,
++	KIND_MODULE     => 9,
++};
++
++my $NAME = qr/[A-Za-z_]\w*/;
++my $MODULE = qr/$NAME(?:::\w+)*/;
++
++# -- finding the modules -------------------------------------------------------
++
++# A desktop does not read ~/.bashrc, which is where perlbrew is set up, so a gedit started from an icon
++# has the perl of the system, without the user's modules. The user's shell knows the right one.
++sub use_perl_of_shell {
++	return if $ENV{PERLBREW_PERL} || !-d ($ENV{PERLBREW_ROOT} || ($ENV{HOME} || '') . '/perl5/perlbrew');
++	my $ask = q{perl -e 'print qq(\ngedit-perl:$^X\ngedit-lib:), $ENV{PERL5LIB} || q(), qq(\n)'};
++	my $pid = open my $out, '-|';
++	return unless defined $pid;
++	if ($pid == 0) {
++		require POSIX;
++		POSIX::setsid();    # an interactive shell would otherwise stop for the terminal of gedit
++		open STDIN, '<', '/dev/null';
++		open STDERR, '>', '/dev/null';
++		exec $ENV{SHELL} || '/bin/sh', '-ic', $ask or POSIX::_exit(1);
++	}
++	my $answer = do { local $/; <$out> };
++	close $out;
++	my ($perl) = ($answer || '') =~ /^gedit-perl:(\/.*)$/m or return;
++	my ($lib) = $answer =~ /^gedit-lib:(.+)$/m;
++	$ENV{PERLBREW_PERL} = $perl;    # so that this happens once
++	$ENV{PERL5LIB} = $lib if $lib;
++	exec $perl, $0, @ARGV if -x $perl;
++}
++
++my ($modules, $modules_time, $modules_dirs) = (undef, 0, '');
++
++# {name => file} of the modules in @dirs and @INC; the first folder that has one wins, as in perl
++sub modules {
++	my @dirs = @_;
++	if (!$modules || $modules_dirs ne "@dirs" || time - $modules_time > MODULES_AGE) {
++		my %found;
++		my @roots = grep { !ref && m{^/} && -d } @dirs, @INC;
++		my %is_root = map { $_ => 1 } @roots;
++		for my $root (@roots) {
++			my @todo = ['', $root];
++			while (my $next = shift @todo) {
++				my ($prefix, $dir) = @$next;
++				opendir my $handle, $dir or next;
++				for my $entry (readdir $handle) {
++					if ($entry =~ /^(\w+)\.(?:pm|pod)\z/) {
++						my $name = "$prefix$1";
++						$found{$name} = "$dir/$entry" if !$found{$name};
++					}
++					elsif ($entry =~ /^$NAME\z/ && $entry ne 'auto' && $entry ne 'unicore' && !$is_root{"$dir/$entry"}) {
++						push @todo, ["$prefix${entry}::", "$dir/$entry"] if -d "$dir/$entry";
++					}
++				}
++			}
++		}
++		delete $found{$_} for grep { !/^$MODULE\z/ } keys %found;
++		($modules, $modules_time, $modules_dirs) = (\%found, time, "@dirs");
++	}
++	return $modules;
++}
++
++sub find_module {
++	my ($name, @dirs) = @_;
++	(my $path = $name) =~ s{::}{/}g;
++	for my $dir (grep { !ref } @dirs, @INC) {
++		for my $file ("$dir/$path.pm", "$dir/$path.pod") {
++			return $file if -f $file;
++		}
++	}
++	return undef;
++}
++
++# the folders that a document can add to @INC: those of "use lib", and lib/ of the distribution it is in
++sub library_dirs {
++	my ($path, $code) = @_;
++	my $here = dirname($path);
++	my @dirs;
++	while ($code =~ /^\s*use\s+lib\b([^;]*);/mg) {
++		for my $dir (strings($1)) {
++			$dir =~ s/\$(?:\{)?(?:FindBin::)?(?:Real)?Bin\b\}?/$here/g;
++			next if $dir =~ /\$/;
++			push @dirs, $dir =~ m{^/} ? $dir : "$here/$dir";
++		}
++	}
++	for (my $dir = $here; $dir ne dirname($dir); $dir = dirname($dir)) {
++		if (-d "$dir/lib" && grep { -e "$dir/$_" } qw(Makefile.PL Build.PL dist.ini cpanfile minil.toml)) {
++			push @dirs, "$dir/lib";
++			last;
++		}
++	}
++	return @dirs;
++}
++
++# -- reading Perl --------------------------------------------------------------
++
++sub read_file {
++	my ($file) = @_;
++	open my $handle, '<:raw', $file or return '';
++	my $bytes = do { local $/; <$handle> };
++	return '' unless defined $bytes;
++	$bytes =~ s/\r\n/\n/g;
++	my $copy = $bytes;
++	my $text = eval { Encode::decode('UTF-8', $copy, Encode::FB_CROAK()) };
++	return defined $text ? $text : Encode::decode('latin1', $bytes);
++}
++
++# $text without documentation, comments, and what follows __END__
++sub code_of {
++	my ($text) = @_;
++	$text =~ s/^=[A-Za-z].*?(?:^=cut\b[^\n]*|\z)//msg;
++	$text =~ s/^__(?:END|DATA)__\n.*//ms;
++	$text =~ s/(?:^|(?<=\s))#.*$//mg;
++	return $text;
++}
++
++# the words in the quotes and qw() of an expression
++sub strings {
++	my ($code) = @_;
++	my @found;
++	while ($code =~ /\bqw\s*(?:\(([^)]*)\)|\[([^\]]*)\]|\{([^}]*)\}|<([^>]*)>|([^\w\s])(.*?)\5)|'([^']*)'|"([^"]*)"/sg) {
++		my ($words) = grep { defined } $1, $2, $3, $4, $6;
++		push @found, defined $words ? split ' ', $words : defined $7 ? $7 : $8;
++	}
++	return @found;
++}
++
++# the names that an expression lists, with those of the arrays that it mentions
++sub names_in {
++	my ($code, $expression, $seen) = @_;
++	$seen ||= {};
++	my @names = strings($expression);
++	while ($expression =~ /\@(?:\{\s*)?(\$)?(?:\w+::)*(\w+)(?:\s*\{\s*['"]?:?(\w+)['"]?\s*\})?/g) {
++		my ($is_ref, $array, $key) = ($1, $2, $3);
++		next if $seen->{$array . ($key || '')}++;
++		push @names, $is_ref ? (defined $key ? names_of_tag($code, $key, $seen) : ()) : names_of_array($code, $array, $seen);
++	}
++	return @names;
++}
++
++sub names_of_array {
++	my ($code, $array, $seen) = @_;
++	my @names;
++	while ($code =~ /(?:\bpush\s*\(?\s*\@(?:\w+::)*\Q$array\E\s*,|\@(?:\w+::)*\Q$array\E\s*=(?!=))\s*([^;]*);/g) {
++		my $expression = $1;
++		push @names, names_in($code, $expression, $seen);
++	}
++	return @names;
++}
++
++sub names_of_tag {
++	my ($code, $tag, $seen) = @_;
++	my @names;
++	while ($code =~ /(?<![\w:])['"]?:?\Q$tag\E['"]?\s*=>\s*(\[[^\]]*\]|\\\@(?:\w+::)*\w+)/g) {
++		push @names, names_in($code, $1, $seen);
++	}
++	return @names;
++}
++
++sub unique {
++	my %seen;
++	return grep { !$seen{$_}++ } @_;
++}
++
++sub functions_only { # Exporter allows "&name"; "$name" and the like are variables
++	return unique(grep { /^$NAME\z/ } map { /^&(.*)/ ? $1 : $_ } @_);
++}
++
++my %cache; # what read_module() has found, by file
++
++# what the file of a module says about it
++sub read_module {
++	my ($name, @dirs) = @_;
++	my $file = find_module($name, @dirs) or return undef;
++	my $time = join ' ', (stat $file)[7, 9];
++	my $module = $cache{$file};
++	return $module if $module && $module->{time} eq $time;
++
++	my $text = read_file($file);
++	my $code = code_of($text);
++	(my $pod_file = $file) =~ s/\.pm\z/.pod/;
++	if ($code =~ /\@EXPORT\s*=\s*\@($MODULE)::EXPORT\s*;/ && $1 ne $name) { # another name for that module
++		my $other = read_module($1, @dirs);
++		return $other if $other;
++	}
++	my $pod = $pod_file ne $file && -f $pod_file ? read_file($pod_file) : $text;
++	my (@subs, @isa);
++	my $package = 'main';
++	while ($code =~ /(?:^|[;{}])\s*(?:package\s+([\w:]+)|sub\s+($NAME)(?!\w|::))/mg) {
++		if (defined $1) { $package = $1 }
++		elsif ($package eq $name) { push @subs, $2 }
++	}
++	@isa = names_of_array($code, 'ISA', {});
++	push @isa, strings($1) while $code =~ /^\s*use\s+(?:parent|base)\b([^;]*);/mg;
++	my ($version) = $code =~ /(?:\$(?:\w+::)*VERSION\s*=\s*(?:\w+(?:::\w+)*->declare\()?|\bpackage\s+\Q$name\E\s+)['"]?(v?[\d._]+)/;
++	$module = $cache{$file} = {
++		name => $name, file => $file, time => $time, code => $code, version => $version,
++		pod => [paragraphs($pod)],
++		subs => [grep { !/^_/ && !/^(?:BEGIN|END|INIT|CHECK|UNITCHECK|AUTOLOAD|DESTROY|import|unimport)\z/ } @subs],
++		isa => [unique(grep { /^$MODULE\z/ && $_ ne $name } @isa)],
++		export => [functions_only(names_of_array($code, 'EXPORT', {}))],
++	};
++	$module->{export_ok} = [functions_only(@{ $module->{export} }, names_of_array($code, 'EXPORT_OK', {}))];
++	return $module;
++}
++
++# the functions that "use $module $arguments;" gives a program
++sub imported {
++	my ($module, $arguments) = @_;
++	$arguments =~ s/^\s*v?\d[\d._]*(?![\w.])\s*(?!,|=>)//; # the version
++	return () if $arguments =~ /^\s*\(\s*\)\s*\z/;
++	my @words = strings($arguments);
++	return @{ $module->{export} } unless @words;
++	my @names;
++	for my $word (@words) {
++		if ($word =~ /^:(\w+)\z/) {
++			my @tag = $1 eq 'DEFAULT' ? @{ $module->{export} } : names_of_tag($module->{code}, $1, {});
++			push @names, @tag ? @tag : @{ $module->{export_ok} }; # a tag that code makes, perhaps
++		}
++		elsif ($word =~ m{^/(.*)/\z}) {
++			my $pattern = eval { no re 'eval'; qr/$1/ } or next;
++			push @names, grep { /$pattern/ } @{ $module->{export_ok} };
++		}
++		elsif ($word =~ /^&?($NAME)\z/) {
++			my $name = $1;
++			# or it is an option for the import() of the module
++			push @names, $name if grep({ $_ eq $name } @{ $module->{export_ok} }, @{ $module->{subs} }) || find_section($module, $name);
++		}
++	}
++	return functions_only(@names);
++}
++
++# [module, function, function, ...] for each module that $code uses
++sub imports {
++	my ($code, @dirs) = @_;
++	my @found;
++	while ($code =~ /(?:^|[;{}])\s*(use|require)\s+($MODULE)\b([^;]*);/mg) {
++		my ($how, $name, $arguments) = ($1, $2, $3);
++		my $module = read_module($name, @dirs) or next;
++		push @found, [$module, $how eq 'use' ? imported($module, $arguments) : ()];
++	}
++	return @found;
++}
++
++# {method => the module that has it}, inherited ones too
++sub methods {
++	my ($name, $depth, @dirs) = @_;
++	my $module = $depth < ISA_DEPTH ? read_module($name, @dirs) : undef;
++	return () unless $module;
++	my %found = map { methods($_, $depth + 1, @dirs) } reverse @{ $module->{isa} };
++	my %exported = map { $_ => 1 } @{ $module->{export_ok} };
++	$found{$_} = $name for grep { !$exported{$_} } @{ $module->{subs} };
++	for my $paragraph (@{ $module->{pod} }) { # some are written in C or made while the program runs
++		next unless $paragraph->{command} =~ /^(?:head\d|item)\z/;
++		my $title = $paragraph->{title};
++		$found{$1} ||= $name if $title =~ /^(?:[\$\@%]\w+\s*=\s*)?(?:\$\w+|\Q$name\E)\s*->\s*($NAME)/;
++	}
++	return %found;
++}
++
++# the class of what is before "->": a class, or a variable that the last "$x = Class->new" before it set
++sub class_of {
++	my ($object, $code, @dirs) = @_;
++	if ($object =~ /^\$(\w+)\z/) {
++		my $class;
++		my $variable = $1;
++		while ($code =~ /\$\Q$variable\E\s*=\s*(?:($MODULE)\s*->\s*new\w*|new\s+($MODULE))\b/g) {
++			$class = defined $1 ? $1 : $2;
++		}
++		return $class;
++	}
++	return $object;
++}
++
++# -- reading documentation -----------------------------------------------------
++
++# the paragraphs of POD in $text, each a {command, title, text}; an ordinary one has the command ''
++sub paragraphs {
++	my ($text) = @_;
++	my @found;
++	while ($text =~ /^(=[A-Za-z].*?)(?:^=cut\b[^\n]*|\z)/msg) {
++		for my $paragraph (split /\n(?:[ \t]*\n)+/, $1) {
++			$paragraph =~ s/^\n+//;
++			next if $paragraph eq '';
++			my ($command, $title) = $paragraph =~ /^=([A-Za-z]\w*)\s*(.*)/s;
++			push @found, {command => $command || '', title => plain($title), text => $paragraph};
++		}
++	}
++	return @found;
++}
++
++# POD without its codes
++sub plain {
++	my ($text) = @_;
++	return '' unless defined $text;
++	1 while $text =~ s/[A-Z]<<+\s+(.*?)\s+>>+/$1/s;
++	$text =~ s/\bL<(?:[^|<>]*\|)?([^<>]*)>/$1/g;
++	$text =~ s/E<gt>/\x{1}/g;
++	$text =~ s/E<lt>/\x{2}/g;
++	$text =~ s/[XZ]<[^<>]*>//g;
++	1 while $text =~ s/[A-Z]<([^<>]*)>/$1/s;
++	$text =~ tr/\x{1}\x{2}/></;
++	$text =~ s/\s+/ /g;
++	$text =~ s/^ | \z//g;
++	return $text;
++}
++
++# how sure it is that a section with this title is about the function: 0 = it is not
++sub match {
++	my ($paragraph, $name) = @_;
++	my $title = $paragraph->{title};
++	return 0 unless index($title, $name) >= 0;
++	if ($paragraph->{command} eq 'item' && $title =~ s/^(?:\*|\d+\.?)\s+//) {
++		return $title =~ /^\Q$name\E\s*\(/ ? 1 : 0; # in bulleted lists, names are mostly those of options
++	}
++	my $is_head = $paragraph->{command} =~ /^head/ ? 1 : 0;
++	return 6 + $is_head if $title =~ /^\Q$name\E\s*(?:\(\s*\))?\z/;
++	return 4 + $is_head if $title =~ /^(?:$NAME\s*(?:\([^()]*\))?\s*(?:,|\/|and|or)\s*)*\Q$name\E(?![\w:'-])/;
++	return 2 + $is_head if $title =~ /(?:->|::|=)\s*\Q$name\E\b/;
++	return 0;
++}
++
++# the paragraphs from number $i to the end of the section that starts there
++sub section {
++	my ($pod, $i) = @_;
++	my ($level) = $pod->[$i]{command} =~ /^head(\d)/;
++	my $depth = 0;
++	my $has_text = 0;
++	my $end = $i + 1;
++	for (; $end < @$pod; $end++) {
++		my $command = $pod->[$end]{command};
++		if ($level) {
++			last if $command =~ /^head(\d)/ && $1 <= $level && ($has_text || $1 < $level);
++		}
++		else {
++			last if $command =~ /^head/ || ($depth == 0 && ($command eq 'back' || ($command eq 'item' && $has_text)));
++			$depth++ if $command eq 'over';
++			$depth-- if $command eq 'back';
++		}
++		# Titles in a row share the text after the last one.
++		$has_text = 1 if $command !~ /^(?:head\d|item)\z/;
++	}
++	return @{$pod}[$i .. $end - 1];
++}
++
++# the section about a function: its paragraphs, or nothing
++sub find_section {
++	my ($module, $name) = @_;
++	my $pod = $module->{pod};
++	my ($best, $best_score) = (undef, 0);
++	for my $i (0 .. $#$pod) {
++		next unless $pod->[$i]{command} =~ /^(?:head\d|item)\z/;
++		my $score = match($pod->[$i], $name);
++		($best, $best_score) = ($i, $score) if $score > $best_score;
++	}
++	return defined $best ? section($pod, $best) : ();
++}
++
++# (how often it does so, the section that mentions a function most), for one without a section of its own
++sub find_mentions {
++	my ($module, $name) = @_;
++	my $pod = $module->{pod};
++	my ($heading, %count);
++	for my $i (0 .. $#$pod) {
++		if ($pod->[$i]{command} =~ /^head(\d)/) {
++			$heading = $i if $1 <= 2;
++		}
++		elsif (defined $heading) {
++			my $n = () = $pod->[$i]{text} =~ /(?:[CBF]<+\s*|<code>|(?<![\w\$\@%>'-]))\Q$name\E(?:\s*\(|\s*>|<\/code>)/g;
++			$count{$heading} += $n if $n;
++		}
++	}
++	my ($best) = sort { $count{$b} <=> $count{$a} || $a <=> $b } keys %count;
++	return defined $best ? ($count{$best}, section($pod, $best)) : ();
++}
++
++# -- showing documentation -----------------------------------------------------
++
++sub html_text {
++	my ($html) = @_;
++	my %entities = (lt => '<', gt => '>', amp => '&', quot => '"', nbsp => ' ', apos => "'");
++	$html =~ s/<br\s*\/?>/ /gi;
++	$html =~ s/<\/?[A-Za-z][^>]*>//g;
++	$html =~ s/&(?:#(\d+)|#x([0-9A-Fa-f]+)|(\w+));/defined $1 ? chr $1 : defined $2 ? chr hex $2 : defined $entities{$3} ? $entities{$3} : "&$3;"/ge;
++	$html =~ s/\s+/ /g;
++	$html =~ s/^ | \z//g;
++	return $html;
++}
++
++sub wrap {
++	my ($text, $indent) = @_;
++	local $Text::Wrap::columns = WIDTH - 1;
++	local $Text::Wrap::huge = 'overflow';
++	local $Text::Wrap::unexpand = 0;
++	return Text::Wrap::wrap($indent, $indent, $text);
++}
++
++# A table of HTML as text: in columns if it is narrow enough, or a paragraph for each row.
++sub table_text {
++	my ($html) = @_;
++	my (@rows, $has_header);
++	while ($html =~ /<tr\b[^>]*>(.*?)(?=<\/tr>|<tr\b|\z)/sgi) {
++		my $row = $1;
++		$has_header = 1 if !@rows && $row =~ /<th\b/i;
++		push @rows, [map { html_text($_) } $row =~ /<t[hd]\b[^>]*>(.*?)(?=<\/t[hd]>|<t[hd]\b|\z)/sgi];
++	}
++	return '' unless @rows;
++	my @widths;
++	for my $row (@rows) {
++		for my $i (0 .. $#$row) {
++			$widths[$i] = length $row->[$i] if length $row->[$i] > ($widths[$i] || 0);
++		}
++	}
++	my $total = 2; # the indentation, and then 2 between columns
++	$total += ($_ || 0) + 2 for @widths;
++	if ($total - 2 <= WIDTH) {
++		splice @rows, 1, 0, [map { '-' x ($_ || 0) } @widths] if $has_header;
++		return join '', map {
++			my $row = $_;
++			(my $line = '  ' . join '  ', map { sprintf '%-*s', $widths[$_] || 0, $row->[$_] } 0 .. $#$row) =~ s/\s+\z//;
++			"$line\n";
++		} @rows;
++	}
++	my @header = $has_header ? @{ shift @rows } : ();
++	return join "\n", map {
++		my ($first, @cells) = @$_;
++		my $text = "  $first\n";
++		for my $i (0 .. $#cells) {
++			next if $cells[$i] eq '';
++			my $label = $header[$i + 1];
++			$label = defined $label && $label !~ /^(?:|description|meaning|details?)\z/i ? "$label: " : '';
++			$text .= wrap($label . $cells[$i], '      ') . "\n";
++		}
++		$text;
++	} @rows;
++}
++
++# {text of an HTML block => what to show for it}, in place of the block
++sub without_html {
++	my @found;
++	my $html; # undef = not in a block of HTML
++	for my $paragraph (@_) {
++		if ($paragraph->{command} eq 'begin' && $paragraph->{title} =~ /^:?html\b/i) {
++			$html = '';
++			next;
++		}
++		if (!defined $html) {
++			push @found, $paragraph->{text};
++		}
++		elsif ($paragraph->{command} eq 'end') {
++			while ($html =~ /<table\b.*?<\/table>/sgi) {
++				my $table = table_text($&);
++				# Lines that start with a space stay as they are. An empty one would end the paragraph.
++				push @found, $table if $table ne '';
++			}
++			undef $html;
++		}
++		else {
++			$html .= "$paragraph->{text}\n\n";
++		}
++	}
++	return @found;
++}
++
++sub render {
++	my ($module, @paragraphs) = @_;
++	my $source = '';
++	my $is_cut = 0;
++	for my $text (without_html(@paragraphs)) {
++		if (length $source > DOCUMENTATION_MAX) {
++			$is_cut = 1;
++			last;
++		}
++		$source .= "$text\n\n";
++	}
++	$source = "=over 4\n\n$source" if $source =~ /^=item/; # and its =back is not missed
++	my $parser = Pod::Text->new(width => WIDTH, indent => 2, quotes => '`', errors => 'none');
++	$parser->no_errata_section(1);
++	$parser->complain_stderr(0);
++	my $bytes = Encode::encode('UTF-8', "=encoding UTF-8\n\n$source");
++	my $output = '';
++	$parser->output_string(\$output);
++	eval { $parser->parse_string_document($bytes); 1 } or return $source;
++	utf8::decode($output); # Pod::Text gives bytes or characters, depending on its version
++	$output =~ s/[ \t]+$//mg;
++	$output =~ s/\n{3,}/\n\n/g;
++	$output =~ s/^\n+|\s+\z//g;
++	$output .= "\n\n`perldoc $module->{name}` has the rest." if $is_cut;
++	return $output;
++}
++
++# (signature, documentation) of a module
++sub describe_module {
++	my ($name, @dirs) = @_;
++	my $module = read_module($name, @dirs) or return ($name, '');
++	my $signature = "package $name" . (defined $module->{version} ? " $module->{version}" : '') . ';';
++	my @pod = grep { $_->{command} !~ /^(?:pod|encoding)\z/ } @{ $module->{pod} };
++	return ($signature, 'This module has no documentation.') unless @pod;
++	return ($signature, render($module, @pod));
++}
++
++# (signature, documentation) of a function or method
++sub describe_function {
++	my ($module_name, $name, @dirs) = @_;
++	my $signature = "${module_name}::$name";
++	my $module = read_module($module_name, @dirs) or return ($signature, '');
++	if (my ($title, @rest) = find_section($module, $name)) {
++		return ($signature, render($module, @rest)) if $title->{title} eq $name;
++		# The title has the arguments, or there are several.
++		return ($signature, render($module, $title, @rest));
++	}
++	if (my ($count, @section) = find_mentions($module, $name)) {
++		my $verb = $count > 1 ? 'describes' : 'mentions';
++		return ($signature, "$module_name $verb $name under `$section[0]{title}`:\n\n" . render($module, @section));
++	}
++	return ($signature, "$module_name does not describe $name.");
++}
++
++# -- the protocol --------------------------------------------------------------
++
++my %documents; # {text, path, dirs} by URI
++
++sub open_document {
++	my ($uri, $text) = @_;
++	(my $path = $uri) =~ s{^file://[^/]*}{};
++	$path =~ s/%([0-9A-Fa-f]{2})/chr hex $1/ge;
++	my $code = code_of($text);
++	$documents{$uri} = {text => $text, path => $path, code => $code, dirs => [library_dirs($path, $code)]};
++}
++
++# (the text of the line, how many of its characters are before the position)
++sub line_at {
++	my ($document, $position) = @_;
++	my $line = (split /\n/, $document->{text}, $position->{line} + 2)[$position->{line}];
++	$line = '' unless defined $line;
++	my ($units, $i) = (0, 0); # the protocol counts units of UTF-16
++	while ($units < $position->{character} && $i < length $line) {
++		$units += ord(substr $line, $i++, 1) > 0xFFFF ? 2 : 1;
++	}
++	return ($line, $i);
++}
++
++# the code before a line, which says what a variable is there
++sub code_before {
++	my ($document, $line) = @_;
++	my @lines = split /\n/, $document->{text}, $line + 2;
++	return code_of(join "\n", @lines[0 .. ($line < $#lines ? $line : $#lines)]);
++}
++
++sub item {
++	my ($kind, $label, $module, $function) = @_;
++	return {label => $label, sortText => lc $label, kind => $kind, data => {module => $module, defined $function ? (function => $function) : ()}};
++}
++
++sub module_items {
++	my ($prefix, @dirs) = @_;
++	return map { item(KIND_MODULE, substr($_, length $prefix), $_) }
++		sort grep { index($_, $prefix) == 0 } keys %{ modules(@dirs) };
++}
++
++# The word at the end of the line is left out: gedit has it.
++sub complete {
++	my ($params) = @_;
++	my $uri = $params->{textDocument}{uri};
++	my $document = $documents{$uri} or return [];
++	my @dirs = @{ $document->{dirs} };
++	my ($line, $column) = line_at($document, $params->{position});
++	(my $before = substr $line, 0, $column) =~ s/\w+\z//;
++	my @items;
++	if ($before =~ /^\s*(?:use|no|require)\s+((?:\w+::)*)\z/) {
++		@items = module_items($1, @dirs);
++	}
++	elsif ($before =~ /^\s*(?:use|no)\s+($MODULE)\b[^;]*\z/) {
++		my $module = read_module($1, @dirs);
++		@items = map { item(KIND_FUNCTION, $_, $module->{name}, $_) } @{ $module->{export_ok} } if $module;
++	}
++	elsif ($before =~ /((?:\w+::)+)\z/) {
++		my $prefix = $1;
++		(my $name = $prefix) =~ s/::\z//;
++		if (my $module = read_module($name, @dirs)) {
++			@items = map { item(KIND_FUNCTION, $_, $name, $_) } unique(@{ $module->{export_ok} }, @{ $module->{subs} });
++		}
++		push @items, module_items($prefix, @dirs);
++	}
++	elsif ($before =~ /(\$?$MODULE)\s*->\s*\z/) {
++		my $class = class_of($1, code_before($document, $params->{position}{line}));
++		my %methods = defined $class ? methods($class, 0, @dirs) : ();
++		@items = map { item(KIND_METHOD, $_, $methods{$_}, $_) } keys %methods;
++	}
++	elsif ($before !~ /(?:[\$\@%]|->\s*)\z/) {
++		for my $import (imports($document->{code}, @dirs)) {
++			my ($module, @functions) = @$import;
++			push @items, map { item(KIND_FUNCTION, $_, $module->{name}, $_) } @functions;
++			push @items, item(KIND_MODULE, $module->{name}, $module->{name}) if $module->{name} =~ /::|^[A-Z]/;
++		}
++	}
++	my %seen;
++	return [sort { lc $a->{label} cmp lc $b->{label} || $a->{label} cmp $b->{label} } grep { !$seen{$_->{label}}++ } @items];
++}
++
++sub describe {
++	my ($data, @dirs) = @_;
++	return defined $data->{function} ? describe_function($data->{module}, $data->{function}, @dirs) : describe_module($data->{module}, @dirs);
++}
++
++# The dirs are those of the document that the list was for, the last one that asked.
++my @last_dirs;
++
++sub resolve {
++	my ($item) = @_;
++	my ($signature, $documentation) = describe($item->{data}, @last_dirs);
++	return {%$item, detail => $signature, documentation => $documentation};
++}
++
++# what the word at a position is, as the data of an item; undef = nothing with documentation
++sub thing_at {
++	my ($document, $line, $column, $line_number) = @_;
++	my @dirs = @{ $document->{dirs} };
++	while ($line =~ /(?<![\w:])$MODULE/g) {
++		my ($start, $end) = ($-[0], $+[0]);
++		next if $end <= $column;
++		return undef if $start > $column;
++		my ($word, $before, $after) = ($&, substr($line, 0, $start), substr($line, $end));
++		if ($before =~ /^\s*(?:use|no|require)\s+\z/) {
++			return find_module($word, @dirs) ? [$start, $end, {module => $word}] : undef;
++		}
++		if ($before =~ /^\s*(?:use|no)\s+($MODULE)\b/) {
++			my $module = read_module($1, @dirs);
++			return $module && grep({ $_ eq $word } @{ $module->{export_ok} }) ? [$start, $end, {module => $1, function => $word}] : undef;
++		}
++		if ($before =~ /(\$?$MODULE)\s*->\s*\z/) {
++			my $class = class_of($1, code_before($document, $line_number));
++			my %methods = defined $class ? methods($class, 0, @dirs) : ();
++			return $methods{$word} ? [$start, $end, {module => $methods{$word}, function => $word}] : undef;
++		}
++		# a variable, a method of an unknown object, a new function, the key of a hash
++		return undef if $before =~ /(?:[\$\@%]|[\$\@%]\{\s*|->\s*|\bsub\s+)\z/ || $after =~ /^\s*=>/ ||
++			($before =~ /[\w\]}>]\{\s*\z/ && $after =~ /^\s*\}/);
++		if ($word =~ /^(.*)::(\w+)\z/) {
++			my ($package, $function) = ($1, $2);
++			return [$start, $end, {module => $word}] if find_module($word, @dirs);
++			my $module = read_module($package, @dirs) or return undef;
++			return grep({ $_ eq $function } @{ $module->{export_ok} }, @{ $module->{subs} }) ? [$start, $end, {module => $package, function => $function}] : undef;
++		}
++		my $found;
++		for my $import (imports($document->{code}, @dirs)) {
++			my ($module, @functions) = @$import;
++			$found = [$start, $end, {module => $module->{name}, function => $word}] if grep { $_ eq $word } @functions;
++			return [$start, $end, {module => $word}] if $module->{name} eq $word && $after =~ /^\s*->/;
++		}
++		return $found; # the last one, which replaced the others
++	}
++	return undef;
++}
++
++sub hover {
++	my ($params) = @_;
++	my $document = $documents{ $params->{textDocument}{uri} } or return undef;
++	my $number = $params->{position}{line};
++	my ($line, $column) = line_at($document, $params->{position});
++	my $thing = thing_at($document, $line, $column, $number) or return undef;
++	my ($start, $end, $data) = @$thing;
++	my ($signature, $documentation) = describe($data, @{ $document->{dirs} });
++	my @units = map { my $n = () = substr($line, 0, $_) =~ /[\x{10000}-\x{10FFFF}]/g; $_ + $n } $start, $end;
++	return {
++		contents => [{language => 'perl', value => $signature}, $documentation],
++		range => {start => {line => $number, character => $units[0]}, end => {line => $number, character => $units[1]}},
++	};
++}
++
++my %answers = (
++	'initialize' => sub {
++		return {capabilities => {
++			textDocumentSync => 1, # 1 = the whole text at every change
++			completionProvider => {triggerCharacters => [':', '>'], resolveProvider => \1},
++			hoverProvider => \1,
++		}};
++	},
++	'textDocument/didOpen' => sub { open_document($_[0]{textDocument}{uri}, $_[0]{textDocument}{text}) },
++	'textDocument/didChange' => sub { open_document($_[0]{textDocument}{uri}, $_[0]{contentChanges}[-1]{text}) },
++	'textDocument/didClose' => sub { delete $documents{ $_[0]{textDocument}{uri} } },
++	'textDocument/completion' => sub {
++		my $document = $documents{ $_[0]{textDocument}{uri} };
++		@last_dirs = $document ? @{ $document->{dirs} } : ();
++		return complete($_[0]);
++	},
++	'completionItem/resolve' => \&resolve,
++	'textDocument/hover' => \&hover,
++	'shutdown' => sub { return undef },
++	'exit' => sub { exit 0 },
++);
++
++sub serve {
++	# JSON::PP is in every perl but needs 0.5 s for a document of 860 kB. The others take 0.01 s.
++	my ($json) = map { my $class = $_; eval "require $class; 1" ? $class->new->utf8->allow_nonref : () } qw(Cpanel::JSON::XS JSON::XS JSON::PP);
++	binmode STDIN;
++	binmode STDOUT;
++	$| = 1;
++	while (1) {
++		my $length;
++		while (defined(my $header = <STDIN>)) {
++			$header =~ s/\r?\n\z//;
++			last if $header eq '' && defined $length;
++			$length = $1 if $header =~ /^Content-Length:\s*(\d+)/i;
++		}
++		return unless defined $length;
++		return unless (read STDIN, my $body, $length) == $length;
++		my $message = $json->decode($body);
++		my $answer = $answers{ $message->{method} || '' };
++		my $result = eval { $answer ? $answer->($message->{params}) : undef };
++		warn $@ if $@;
++		next unless defined $message->{id};
++		my $reply = $json->encode({jsonrpc => '2.0', id => $message->{id}, result => ref $result ? $result : undef});
++		print 'Content-Length: ', length $reply, "\r\n\r\n", $reply;
++	}
++}
++
++use_perl_of_shell();
++if (@ARGV && $ARGV[0] eq '--show') {
++	binmode STDOUT, ':encoding(UTF-8)';
++	my ($signature, $documentation) = @ARGV > 2 ? describe_function(@ARGV[1, 2]) : describe_module($ARGV[1]);
++	print "$signature\n\n$documentation\n";
++}
++else {
++	serve();
++}

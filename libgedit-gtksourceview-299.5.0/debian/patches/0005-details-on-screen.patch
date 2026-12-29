@@ -1,0 +1,38 @@
+Description: Keep the details beside the completion list on the screen
+Author: David E. Condon <dcondon@uidaho.edu>
+Forwarded: no
+Last-Update: 2026-12-29
+---
+--- a/gtksourceview/gtksourcecompletion.c
++++ b/gtksourceview/gtksourcecompletion.c
+@@ -746,14 +746,17 @@
+ 	gint x, y;
+ 	gint width, height;
+ 	gint screen_width;
++	gint screen_height;
+ 	gint info_width;
++	gint info_height;
+ 
+ 	gtk_window_get_position (GTK_WINDOW (completion->priv->main_window), &x, &y);
+ 	gtk_window_get_size (GTK_WINDOW (completion->priv->main_window), &width, &height);
+-	gtk_window_get_size (GTK_WINDOW (completion->priv->info_window), &info_width, NULL);
++	gtk_window_get_size (GTK_WINDOW (completion->priv->info_window), &info_width, &info_height);
+ 
+ 	screen = gtk_window_get_screen (GTK_WINDOW (completion->priv->main_window));
+ 	screen_width = gdk_screen_get_width (screen);
++	screen_height = gdk_screen_get_height (screen);
+ 
+ 	/* Determine on which side to place it */
+ 	if (x + width + info_width >= screen_width)
+@@ -765,6 +768,11 @@
+ 		x += width;
+ 	}
+ 
++	/* Local change, not upstream (debian/patches/0005-details-on-screen.patch):
++	 * up, if long documentation would go past the bottom of the screen.
++	 */
++	y = MAX (0, MIN (y, screen_height - info_height));
++
+ 	gtk_window_move (GTK_WINDOW (completion->priv->info_window), x, y);
+ }
+ 

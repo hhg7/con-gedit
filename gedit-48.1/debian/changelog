@@ -1,3 +1,11 @@
+gedit (48.1-9build1+local5) resolute; urgency=medium
+
+  * Local change: the Code Completion plugin knows Perl. It lists modules after
+    "use", and imported functions, with their documentation, which also shows
+    under a word that the pointer rests on (0002-code-completion.patch).
+
+ -- David E. Condon <dcondon@uidaho.edu>  Tue, 29 Dec 2026 14:20:14 -0600
+
 gedit (48.1-9build1+local4) resolute; urgency=medium
 
   * Local change: a Code Completion plugin lists the members of an object in

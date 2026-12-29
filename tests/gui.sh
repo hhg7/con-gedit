@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runs folding tests, each in a gedit and an X server of its own (27 tests, about 30 s).
+# Runs folding tests, each in a gedit and an X server of its own (30 tests, about 30 s).
 # usage: gui.sh [test...]; INST=<prefix of the gedit to test>, OUTDIR=<logs and screenshots>,
 #        PLUGINS=<plugins to copy to the user's folder, for a gedit that is not in its prefix>
 #
@@ -8,6 +8,8 @@
 # /dev/shm/gedit-fold/t and both patched source trees in /dev/shm/gedit-fold/src, build.sh [asan] builds
 # the gedit to test, and mutate.py <n> 8 runs n mutants. Run the container with
 # --bind /dev/shm,/mnt/ceph/dcondon/prog/gedit-container/bwrap:/usr/bin/bwrap
+#
+# perl-server.t tests the language server for Perl; it needs no gedit.
 #
 # The members_ tests also need pylsp and clangd. They are not in the container: put them, or scripts that
 # run them from unpacked packages, in /dev/shm/gedit-fold/lsp/bin.
@@ -54,5 +56,5 @@ theme-variant='dark'" >> "$out/home/.config/glib-2.0/settings/keyfile"
 	[ $s = 0 ] && echo "PASS $name" || echo "FAIL $name ($s)"
 }
 export -f one
-tests=${*:-c keys edit copy primary drag search save python perl languages indent bottom wrap scroll tabs batches members_python members_nowhere members_self members_folded members_c members_cpp members_tabs members_crash members_large large}
+tests=${*:-c keys edit copy primary drag search save python perl languages indent bottom wrap scroll tabs batches members_python members_nowhere members_self members_folded members_c members_cpp members_tabs members_crash members_large perl_modules perl_functions perl_hover large}
 printf '%s\n' $tests | xargs -P ${JOBS:-16} -I{} bash -c 'one {}'
