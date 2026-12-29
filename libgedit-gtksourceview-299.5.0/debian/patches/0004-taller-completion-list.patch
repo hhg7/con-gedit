@@ -1,0 +1,20 @@
+Description: Show 12 rows in the completion list
+Author: David E. Condon <dcondon@uidaho.edu>
+Forwarded: no
+Last-Update: 2026-12-29
+---
+--- a/gtksourceview/gtksourcecompletioncontainer.c
++++ b/gtksourceview/gtksourcecompletioncontainer.c
+@@ -36,7 +36,11 @@
+ #include "gtksourcecompletioncontainer.h"
+ 
+ #define UNREALIZED_WIDTH  350
+-#define MAX_HEIGHT        180
++
++/* Local change, not upstream (debian/patches/0004-taller-completion-list.patch):
++ * 180 upstream, which is 6 to 7 rows. In pixels, chosen by eye.
++ */
++#define MAX_HEIGHT        300
+ 
+ G_DEFINE_TYPE (GtkSourceCompletionContainer,
+ 	       _gtk_source_completion_container,

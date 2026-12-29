@@ -1,0 +1,826 @@
+Description: List the members of an object while you type
+ A plugin, Code Completion, which asks a language server: pylsp for Python,
+ clangd for C and C++, jdtls for Java.
+Author: David E. Condon <dcondon@uidaho.edu>
+Forwarded: no
+Last-Update: 2026-12-29
+---
+--- a/plugins/meson.build
++++ b/plugins/meson.build
+@@ -16,6 +16,7 @@
+   '--output=@OUTPUT@'
+ ]
+ 
++subdir('codecompletion')
+ subdir('docinfo')
+ subdir('filebrowser')
+ subdir('modelines')
+--- a/po/POTFILES.in
++++ b/po/POTFILES.in
+@@ -52,6 +52,7 @@
+ gedit/resources/ui/gedit-replace-dialog.ui
+ gedit/resources/ui/gedit-view-frame.ui
+ gedit/resources/ui/gedit-window.ui
++plugins/codecompletion/codecompletion.plugin.desktop.in
+ plugins/docinfo/docinfo.plugin.desktop.in
+ plugins/docinfo/gedit-docinfo-plugin.c
+ plugins/docinfo/resources/ui/gedit-docinfo-plugin.ui
+--- a/plugins/codecompletion/__init__.py
++++ b/plugins/codecompletion/__init__.py
+@@ -0,0 +1,488 @@
++"""Lists the members of an object while you type, as in "text." in Python or "p->" in C.
++
++A language server finds them: languages.py says which, lsp.py talks to it. The
++list, its keys and the window beside it are those of GtkSourceView."""
++
++import os
++import re
++
++import gi
++
++gi.require_version("Gedit", "3.0")
++gi.require_version("Gtk", "3.0")
++gi.require_version("GtkSource", "300")
++from gi.repository import Gedit, Gio, GLib, GObject, Gtk, GtkSource, Pango
++
++from .languages import LANGUAGES, clean_up
++from .lsp import Server
++
++DETAILS_WIDTH = 80      # characters in a line, as many as docstrings have
++DETAILS_HEIGHT = 320    # pixels before the documentation scrolls. Chosen by eye.
++DOCUMENTATION_MAX = 5000 # characters. A guess: some modules document themselves at book length.
++
++# Characters that end a line for GtkTextBuffer or for Python's str.splitlines(), which pylsp uses, but not
++# for both. The server gets others of the same length, so that it counts lines as GtkTextBuffer does.
++LINE_ENDS = str.maketrans({
++	"\v": " ", "\f": " ", "\x1c": " ", "\x1d": " ", "\x1e": " ", "\x85": " ", "\u2028": " ", "\u2029": "\n"})
++
++# CompletionItemKind of the protocol: a color and a shape for the icon.
++CUBE = "M8 1.8 13.6 4.6 13.6 11.2 8 14.2 2.4 11.2 2.4 4.6ZM2.4 4.6 8 7.6 13.6 4.6M8 7.6 8 14.2"
++BOX = "M2 5 8 2.5 14 5 14 10 8 13.5 2 10ZM2 5 8 8 14 5"
++SQUARES = "M2.5 2.5H9V9H2.5ZM9 6H13.5V13.5H6V9"
++LINES = "M3 4H13M3 8H13M3 12H9"
++KINDS = {
++	2: ("#b180d7", CUBE), 3: ("#b180d7", CUBE), 4: ("#b180d7", CUBE),      # method, function, constructor
++	5: ("#4a9fe0", BOX), 6: ("#4a9fe0", BOX), 10: ("#4a9fe0", BOX),        # field, variable, property
++	20: ("#4a9fe0", BOX), 21: ("#4a9fe0", BOX),                            # member of an enum, constant
++	7: ("#e08e1b", SQUARES), 8: ("#e08e1b", SQUARES), 13: ("#e08e1b", SQUARES), # class, interface, enum
++	22: ("#e08e1b", SQUARES), 25: ("#e08e1b", SQUARES),                    # struct, type parameter
++}
++CALLABLE = (2, 3, 4)
++CLASS = 7
++
++servers = {}  # Server by its command line
++icons = {}
++show_details = True # the state of the Details button, for all tabs
++
++
++def get_icon(kind):
++	color, path = KINDS.get(kind, ("#8a8a8a", LINES))
++	if (color, path) not in icons:
++		svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path d="{path}" fill="none" '
++			f'stroke="{color}" stroke-width="1.2" stroke-linejoin="round"/></svg>')
++		icons[color, path] = Gio.BytesIcon.new(GLib.Bytes.new(svg.encode()))
++	return icons[color, path]
++
++
++def utf16_length(text):
++	"""The protocol counts columns in units of UTF-16."""
++	return len(text.encode("utf-16-le", "surrogatepass")) // 2
++
++
++def is_word(char):
++	"""Whether char is part of a word for the completion of GtkSourceView."""
++	return char.isalnum() or char == "_"
++
++
++def split_word(text):
++	"""Splits a line into what is before its last word, and that word."""
++	i = len(text)
++	while i > 0 and is_word(text[i - 1]):
++		i -= 1
++	return text[:i], text[i:]
++
++
++def is_after_object(text, operators):
++	"""Whether text ends in an operator that a member comes after."""
++	operator = next((o for o in operators if text.endswith(o)), None)
++	if operator is None or text.endswith(".."):
++		return False
++	# "1." is a number.
++	return not (operator == "." and re.search(r"(?<![\w.)\]])\d\w*\.$", text))
++
++
++class Provider(GObject.Object, GtkSource.CompletionProvider):
++	"""Completes the text of one view."""
++
++	__gtype_name__ = "GeditCodeCompletionProvider"
++
++	def __init__(self, view):
++		super().__init__()
++		self.view = view
++		self.buffer = view.get_buffer()
++		self.completion = view.get_completion()
++
++		# The document as the server knows it.
++		self.server = None
++		self.opened = None   # its language and URI, None = the server does not know it
++		self.version = 0
++		self.changed = False
++
++		# The list, and the request that is to bring the next one.
++		self.context = None  # of GtkSourceCompletion, None = nothing waits for a list
++		self.context_handler = 0
++		self.key = None      # the place that the list is for
++		self.asked = ""      # the part of the word that was there
++		self.incomplete = False
++		self.proposals = None # None = there is no list yet
++		self.request = None
++
++		self.details = Details(self)
++		self.properties = {name: self.completion.get_property(name) for name in ("remember-info-visibility", "show-headers")}
++		self.completion.set_property("remember-info-visibility", True)
++		self.completion.set_property("show-headers", False)
++		self.button = None
++		self.handlers = [
++			(self.buffer, self.buffer.connect("changed", self.on_changed)),
++			(self.buffer, self.buffer.connect("modified-changed", self.on_modified_changed)),
++			(self.completion, self.completion.connect_after("show", self.on_show)),
++			(self.completion, self.completion.connect("hide", self.on_hide)),
++		]
++		self.completion.add_provider(self)
++
++	def remove(self):
++		self.forget()
++		self.completion.hide()
++		self.completion.remove_provider(self)
++		for name, value in self.properties.items():
++			self.completion.set_property(name, value)
++		for source, handler in self.handlers:
++			source.disconnect(handler)
++		self.close()
++
++	# -- the document ---------------------------------------------------------
++
++	def get_language(self):
++		language = self.buffer.get_language()
++		return LANGUAGES.get(language.get_id()) if language else None
++
++	def get_uri(self, language):
++		location = self.buffer.get_file().get_location()
++		path = location.get_path() if location else None
++		if path is None:
++			path = os.path.join(GLib.get_home_dir(), f".gedit-unsaved-{id(self):x}{language.extension}")
++		return Gio.File.new_for_path(path).get_uri()
++
++	def get_text(self, start, end):
++		return self.buffer.get_slice(start, end, True).translate(LINE_ENDS)
++
++	def sync(self):
++		"""Gives the server the document as it is now. Returns whether there is a server."""
++		language = self.get_language()
++		command = language.command() if language else None
++		if command is None:
++			self.close()
++			return False
++		opened = (language.lsp_id, self.get_uri(language))
++		server = servers.get(tuple(command))
++		if self.opened != opened or self.server is not server:
++			self.close()
++			if server is None:
++				try:
++					server = Server(command, language.settings)
++				except GLib.Error as error:
++					print(f"codecompletion: {error.message}")
++					return False
++				server.users = 0
++				servers[tuple(command)] = server
++			server.users += 1
++			self.server = server
++			self.opened = opened
++			self.version += 1
++			server.notify("textDocument/didOpen", {"textDocument": {
++				"uri": opened[1], "languageId": opened[0], "version": self.version,
++				"text": self.get_text(*self.buffer.get_bounds())}})
++		elif self.changed:
++			self.version += 1
++			server.notify("textDocument/didChange", {
++				"textDocument": {"uri": opened[1], "version": self.version},
++				"contentChanges": [{"text": self.get_text(*self.buffer.get_bounds())}]})
++		self.changed = False
++		return server.alive
++
++	def close(self):
++		"""Ends the server too, if no other document needs it."""
++		if self.opened is None:
++			return
++		self.server.notify("textDocument/didClose", {"textDocument": {"uri": self.opened[1]}})
++		self.server.users -= 1
++		if self.server.users == 0:
++			self.server.stop()
++			for command in [c for c, s in servers.items() if s is self.server]:
++				del servers[command]
++				clean_up(command)
++		self.server = None
++		self.opened = None
++
++	def on_changed(self, buffer):
++		self.changed = True
++
++	def on_modified_changed(self, buffer):
++		"""Starts the server at the first edit, so that it is ready for the first list. Reading a file does not."""
++		if buffer.get_modified() and self.opened is None:
++			self.sync()
++
++	# -- GtkSource.CompletionProvider -----------------------------------------
++
++	def do_get_name(self):
++		return "Code Completion"
++
++	def do_get_activation(self):
++		return GtkSource.CompletionActivation.INTERACTIVE | GtkSource.CompletionActivation.USER_REQUESTED
++
++	def do_get_interactive_delay(self):
++		return 0
++
++	def do_match(self, context):
++		language = self.get_language()
++		if language is None:
++			return False
++		if self.is_requested(context):
++			return language.command() is not None
++		before, word = split_word(self.get_line_before(self.get_iter(context)))
++		if not is_after_object(before, language.operators) or re.match(r"\s*#\s*include\b", before):
++			return False
++		start = self.get_iter(context)
++		start.backward_chars(len(word) + 1)
++		self.buffer.ensure_highlight(start, self.get_iter(context)) # or it may not know the last letters yet
++		if any(self.buffer.iter_has_context_class(start, name) for name in ("comment", "string")):
++			return False
++		return language.command() is not None
++
++	def do_populate(self, context):
++		if self.context is not None:
++			self.context.disconnect(self.context_handler)
++		self.context = context
++		self.context_handler = context.connect("cancelled", self.on_cancelled)
++
++		at = self.get_iter(context)
++		before, word = split_word(self.get_line_before(at))
++		key = (at.get_line(), before)
++		if (key == self.key and word.startswith(self.asked) and
++				not (self.incomplete and word != self.asked)):
++			if self.proposals is not None:
++				self.show(word)
++			return # or the list for this place is on its way
++
++		was_cut_off = key == self.key and self.incomplete
++		self.forget()
++		self.key = key
++		language = self.get_language()
++		if is_after_object(before, language.operators) and not was_cut_off:
++			# Every member, so that this list will do for the letters to come.
++			at.backward_chars(len(word))
++			self.asked = ""
++		else:
++			self.asked = word
++		if not self.sync():
++			self.context.add_proposals(self, [], True)
++			return
++		self.request = self.server.request("textDocument/completion", {
++			"textDocument": {"uri": self.opened[1]},
++			"position": {"line": at.get_line(), "character": utf16_length(self.get_line_before(at))},
++			"context": {"triggerKind": 1},
++		}, self.on_list)
++
++	def do_get_info_widget(self, proposal):
++		return self.details
++
++	def do_update_info(self, proposal, info):
++		self.details.show_item(proposal.item)
++
++	def do_activate_proposal(self, proposal, at):
++		"""Inserts the proposal in place of the word before at."""
++		item = proposal.item
++		edit = item.get("textEdit") or {}
++		at = self.buffer.get_iter_at_mark(self.buffer.get_insert())
++		before, word = split_word(self.get_line_before(at))
++		start = at.copy()
++		start.backward_chars(len(word))
++		position = edit.get("range", {}).get("start")
++		if position and position["line"] == at.get_line():
++			# It can start left of the word: clangd replaces the "." after a pointer.
++			units = before.encode("utf-16-le", "surrogatepass")[:2 * position["character"]]
++			left = len(units.decode("utf-16-le", "replace"))
++			if left < len(before):
++				start.set_line_offset(left)
++		self.buffer.begin_user_action()
++		self.buffer.delete(start, at)
++		self.buffer.insert(start, edit.get("newText") or item.get("insertText") or item["label"])
++		self.buffer.end_user_action()
++		return True
++
++	# -- the list -------------------------------------------------------------
++
++	def is_requested(self, context):
++		return context.props.activation == GtkSource.CompletionActivation.USER_REQUESTED
++
++	def get_iter(self, context):
++		result = context.get_iter()
++		return result[1] if isinstance(result, tuple) else result
++
++	def get_line_before(self, at):
++		start = at.copy()
++		start.set_line_offset(0)
++		return self.get_text(start, at)
++
++	def forget(self):
++		"""Drops the list and any request for one."""
++		if self.request is not None:
++			self.server.cancel(self.request)
++			self.request = None
++		self.key = None
++		self.asked = ""
++		self.incomplete = False
++		self.proposals = None
++
++	def on_cancelled(self, context):
++		context.disconnect(self.context_handler)
++		self.context = None
++
++	def on_hide(self, completion):
++		self.forget()
++
++	def on_list(self, result):
++		self.request = None
++		if isinstance(result, dict):
++			self.incomplete = bool(result.get("isIncomplete"))
++			result = result.get("items")
++		items = sorted(result or [], key=lambda item: item.get("sortText") or item["label"])
++		self.proposals = []
++		names = set()
++		for item in items:
++			name = (item.get("filterText") or item.get("insertText") or item["label"]).strip()
++			name = name.lstrip(".->:") # clangd has them if it is to replace the operator
++			if self.asked == "" and name in names:
++				continue # another overload
++			names.add(name)
++			proposal = GtkSource.CompletionItem(label=name, text=name, gicon=get_icon(item.get("kind")), info="")
++			proposal.item = item
++			proposal.name = name
++			self.proposals.append(proposal)
++		if self.context is None:
++			self.forget()
++			return
++		_, word = split_word(self.get_line_before(self.get_iter(self.context)))
++		self.show(word)
++
++	def show(self, word):
++		"""Lists the proposals that start with word, those in the same case first."""
++		found = [p for p in self.proposals if p.name.lower().startswith(word.lower())]
++		found.sort(key=lambda p: not p.name.startswith(word))
++		if not self.is_requested(self.context) and any(p.name == word for p in found):
++			# The word is complete, so Enter must be a new line and not a choice from the list.
++			found = []
++		self.context.add_proposals(self, found, True)
++
++	# -- the window beside the list -------------------------------------------
++
++	def on_show(self, completion):
++		"""Opens the details, which GtkSourceView has behind a button."""
++		if self.button is None:
++			self.button = find_details_button()
++			if self.button is None:
++				return
++			self.handlers.append((self.button, self.button.connect("toggled", self.on_toggled)))
++		self.button.set_active(show_details)
++
++	def on_toggled(self, button):
++		global show_details
++		show_details = button.get_active()
++
++
++def find_details_button():
++	"""The Details button of the list that shows. GtkSourceCompletion has no function for it."""
++	def find_in(widget):
++		if isinstance(widget, Gtk.ToggleButton):
++			return widget
++		if isinstance(widget, Gtk.Container):
++			for child in widget.get_children():
++				if button := find_in(child):
++					return button
++		return None
++
++	for window in Gtk.Window.list_toplevels():
++		if isinstance(window, GtkSource.CompletionInfo) and window.get_visible():
++			if button := find_in(window):
++				return button
++	return None
++
++
++class Details(Gtk.Box):
++	"""The signature of a proposal, in the colors of the document, and its documentation."""
++
++	__gtype_name__ = "GeditCodeCompletionDetails"
++
++	def __init__(self, provider):
++		super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin=6)
++		self.provider = provider
++		self.item = None
++		self.signature = GtkSource.View(
++			editable=False, cursor_visible=False, can_focus=False, monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR)
++		self.line = Gtk.Separator()
++		self.text = Gtk.Label(
++			xalign=0, yalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, width_chars=DETAILS_WIDTH,
++			max_width_chars=DETAILS_WIDTH)
++		self.scrolled = Gtk.ScrolledWindow(
++			hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True,
++			max_content_height=DETAILS_HEIGHT)
++		self.scrolled.add(self.text)
++		self.pack_start(self.signature, False, False, 0)
++		self.pack_start(self.line, False, False, 0)
++		self.pack_start(self.scrolled, True, True, 0)
++		self.show_all()
++
++	def show_item(self, item):
++		self.item = item
++		server = self.provider.server
++		if server is not None and server.can_resolve and not item.get("resolved"):
++			def resolved(result):
++				item.update(result or {})
++				item["resolved"] = True
++				if self.item is item:
++					self.fill()
++			server.request("completionItem/resolve", {k: v for k, v in item.items() if k != "resolved"}, resolved)
++		self.fill()
++
++	def fill(self):
++		signature, text = describe(self.item, self.provider.buffer.get_language())
++		buffer = self.signature.get_buffer()
++		buffer.set_language(self.provider.buffer.get_language())
++		buffer.set_style_scheme(self.provider.buffer.get_style_scheme())
++		buffer.set_text(signature)
++		# A text view that wraps does not ask for the width of its text.
++		layout = self.signature.create_pango_layout(signature)
++		char = self.signature.create_pango_layout("0").get_pixel_size()[0]
++		self.signature.set_size_request(min(layout.get_pixel_size()[0], DETAILS_WIDTH * char) + char, -1)
++		self.text.set_text(text)
++		self.line.set_visible(bool(text))
++		self.scrolled.set_visible(bool(text))
++		self.scrolled.get_vadjustment().set_value(0)
++		window = self.get_toplevel()
++		if isinstance(window, Gtk.Window):
++			window.resize(1, 1) # as small as the new text allows
++
++
++def describe(item, language):
++	"""The signature and the documentation of an item."""
++	documentation = item.get("documentation") or ""
++	if isinstance(documentation, dict):
++		documentation = documentation.get("value") or ""
++	documentation = documentation.replace("\xa0", " ").strip()[:DOCUMENTATION_MAX]
++	name = (item.get("insertText") or item["label"]).strip()
++	detail = (item.get("detail") or "").strip()
++
++	if language is not None and language.get_id().startswith("python"):
++		# pylsp puts the signatures before the first blank line, and in detail where the item is defined.
++		first, _, rest = documentation.partition("\n\n")
++		if first.startswith(name + "("):
++			keyword = {CLASS: "class "}.get(item.get("kind"), "def " if item.get("kind") in CALLABLE else "")
++			lines = [keyword + line if line.startswith(name + "(") else line for line in first.split("\n")]
++			return "\n".join(lines), rest.strip()
++		return name, documentation
++
++	if documentation.startswith(name + "\n"): # jdtls has the name as a heading
++		documentation = documentation[len(name):].strip()
++	label = item["label"].strip()
++	if detail.startswith("["): # clangd: "[3 overloads]"
++		return f"{label} {detail}", documentation
++	if name + "(" in detail:   # jdtls: "String.trim() : String"
++		return detail, documentation
++	return f"{detail} {label}".strip(), documentation
++
++
++class CodeCompletionPlugin(GObject.Object, Gedit.ViewActivatable):
++	__gtype_name__ = "GeditCodeCompletionPlugin"
++
++	view = GObject.Property(type=Gedit.View)
++
++	def __init__(self):
++		super().__init__()
++		self.provider = None
++
++	def do_activate(self):
++		self.provider = Provider(self.view)
++
++	def do_deactivate(self):
++		self.provider.remove()
++		self.provider = None
+--- a/plugins/codecompletion/codecompletion.plugin.desktop.in
++++ b/plugins/codecompletion/codecompletion.plugin.desktop.in
+@@ -0,0 +1,8 @@
++[Plugin]
++Loader=python3
++Module=codecompletion
++IAge=3
++Name=Code Completion
++Description=List the members of an object while you type. Needs pylsp for Python, clangd for C and C++, and jdtls for Java.
++Authors=David E. Condon
++Copyright=Copyright © 2026 David E. Condon
+--- a/plugins/codecompletion/languages.py
++++ b/plugins/codecompletion/languages.py
+@@ -0,0 +1,96 @@
++"""Which program knows the members of an object, for each language.
++
++To add a language, add an entry to LANGUAGES. Its server must speak the Language
++Server Protocol on its standard input and output."""
++
++import glob
++import os
++import re
++import shutil
++import tempfile
++
++jdtls_data = None # where jdtls keeps its notes; only one jdtls at a time can use a folder
++
++
++class Language:
++	def __init__(self, lsp_id, command, extension, operators=(".",), settings=None):
++		self.lsp_id = lsp_id         # the languageId of the protocol
++		self.command = command       # a function that returns the command line, or None if it is not installed
++		self.extension = extension   # of the made-up name for a file that is not saved yet
++		self.operators = operators   # what the members of an object come after
++		self.settings = settings or {}
++
++
++def find(program, *args):
++	path = shutil.which(program) or shutil.which(program, path=os.path.expanduser("~/.local/bin"))
++	return [path, *args] if path else None
++
++
++def pylsp():
++	return find("pylsp", "--check-parent-process")
++
++
++def clangd():
++	return find(
++		"clangd",
++		"--completion-parse=always",     # wait for the headers instead of guessing from the words of the file
++		"--completion-style=bundled",    # one entry for all overloads
++		"--function-arg-placeholders=0",
++		"--header-insertion=never",
++		"--background-index=0",          # do not read the other files of a project
++		"--clang-tidy=0",
++		"--limit-results=1000",          # a guess; its default of 100 cuts large classes off
++		"--log=error")
++
++
++def jdtls():
++	"""jdtls needs Java 21 or newer, which need not be the java of $PATH or $JAVA_HOME."""
++	global jdtls_data
++	if find("jdtls") is None:
++		return None
++	if jdtls_data is None:
++		jdtls_data = tempfile.mkdtemp(prefix="gedit-jdtls-")
++	newest = 20
++	args = []
++	for java in glob.glob("/usr/lib/jvm/java-*-openjdk-*/bin/java"):
++		version = int(re.search(r"/java-(?:1\.)?(\d+)", java).group(1))
++		if version > newest:
++			newest = version
++			args = ["--java-executable", java]
++	return find("jdtls", *args, "-data", jdtls_data)
++
++
++def clean_up(command):
++	"""Removes what a server leaves behind. Call it when the server has ended."""
++	global jdtls_data
++	if jdtls_data in command:
++		shutil.rmtree(jdtls_data, ignore_errors=True)
++		jdtls_data = None
++
++
++# pylsp also checks style and errors, which nothing here shows.
++PYLSP_SETTINGS = {"pylsp": {"plugins": {
++	**{name: {"enabled": False} for name in (
++		"autopep8", "flake8", "mccabe", "preload", "pycodestyle", "pydocstyle", "pyflakes", "pylint",
++		"rope_autoimport", "rope_completion", "yapf")},
++	"jedi_completion": {"resolve_at_most": 0}, # signatures come with the documentation, one at a time
++}}}
++
++# jdtls lists 50 members by default, in no useful order; 0 = all.
++JDTLS_SETTINGS = {"java": {"completion": {"maxResults": 0}}}
++
++C_OPERATORS = (".", "->")
++CPP_OPERATORS = (".", "->", "::")
++
++# The keys are the ids of the language files of GtkSourceView.
++LANGUAGES = {
++	"python": Language("python", pylsp, ".py", settings=PYLSP_SETTINGS),
++	"python3": Language("python", pylsp, ".py", settings=PYLSP_SETTINGS),
++	"c": Language("c", clangd, ".c", C_OPERATORS),
++	"chdr": Language("c", clangd, ".h", CPP_OPERATORS), # GtkSourceView calls every .h file this
++	"cpp": Language("cpp", clangd, ".cpp", CPP_OPERATORS),
++	"cpphdr": Language("cpp", clangd, ".hpp", CPP_OPERATORS),
++	"cuda": Language("cuda", clangd, ".cu", CPP_OPERATORS),
++	"objc": Language("objective-c", clangd, ".m", C_OPERATORS),
++	"java": Language("java", jdtls, ".java", (".", "::"), JDTLS_SETTINGS),
++}
+--- a/plugins/codecompletion/lsp.py
++++ b/plugins/codecompletion/lsp.py
+@@ -0,0 +1,177 @@
++"""A client for one language server, on the main loop of GLib.
++
++Protocol: Language Server Protocol 3.17,
++https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/"""
++
++import json
++import os
++
++from gi.repository import Gio, GLib
++
++READ_SIZE = 65536 # bytes at a time, the capacity of a pipe on Linux
++
++CAPABILITIES = {
++	"textDocument": {
++		"synchronization": {},
++		"completion": {
++			# An extension of clangd: "p." with a pointer p completes to "p->x".
++			"editsNearCursor": True,
++			"contextSupport": True,
++			"completionItem": {
++				"snippetSupport": False,
++				"documentationFormat": ["plaintext", "markdown"],
++				"resolveSupport": {"properties": ["documentation", "detail"]},
++			},
++		},
++	},
++	"workspace": {"configuration": True, "didChangeConfiguration": {}},
++}
++
++
++class Server:
++	"""Runs from the first request or notification until stop(). It is not started again after a crash."""
++
++	def __init__(self, command, settings):
++		self.settings = settings
++		self.alive = True
++		self.can_resolve = False
++		self._last_id = 0
++		self._callbacks = {}  # by the id of the request
++		self._waiting = []    # what to send when the server has started, None = it has
++		self._to_write = b""
++		self._writing = False
++		self._read = b""
++		launcher = Gio.SubprocessLauncher.new(
++			Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE)
++		launcher.set_cwd(GLib.get_home_dir())
++		self._process = launcher.spawnv(command)
++		self._stdin = self._process.get_stdin_pipe()
++		self._stdout = self._process.get_stdout_pipe()
++		self._read_more()
++		self._last_id = 1
++		self._callbacks[1] = self._started
++		self._send({"id": 1, "method": "initialize", "params": {
++			"processId": os.getpid(),
++			"rootUri": None, # one server is for all documents, wherever they are
++			"capabilities": CAPABILITIES,
++			"initializationOptions": {"settings": settings}, # where jdtls looks; the others wait for _started()
++		}})
++
++	def request(self, method, params, callback):
++		"""Calls callback with the result, or with None if there is none. Returns an id for cancel()."""
++		if not self.alive:
++			callback(None)
++			return None
++		self._last_id += 1
++		self._callbacks[self._last_id] = callback
++		self._send_later({"id": self._last_id, "method": method, "params": params})
++		return self._last_id
++
++	def cancel(self, request):
++		if self._callbacks.pop(request, None):
++			self.notify("$/cancelRequest", {"id": request})
++
++	def notify(self, method, params):
++		if self.alive:
++			self._send_later({"method": method, "params": params})
++
++	def stop(self):
++		self._callbacks.clear()
++		if self.alive:
++			self._end()
++		self._process.wait(None) # not long: it was killed, or has ended
++
++	def _started(self, result):
++		if result is None:
++			self._end()
++			return
++		provider = result.get("capabilities", {}).get("completionProvider") or {}
++		self.can_resolve = bool(provider.get("resolveProvider"))
++		waiting, self._waiting = self._waiting, None
++		self._send({"method": "initialized", "params": {}})
++		self._send({"method": "workspace/didChangeConfiguration", "params": {"settings": self.settings}})
++		for message in waiting:
++			self._send(message)
++
++	def _end(self):
++		self.alive = False
++		self._process.force_exit()
++		callbacks, self._callbacks = self._callbacks, {}
++		for callback in callbacks.values():
++			callback(None)
++
++	# -- output ---------------------------------------------------------------
++
++	def _send_later(self, message):
++		if self._waiting is None:
++			self._send(message)
++		else:
++			self._waiting.append(message)
++
++	def _send(self, message):
++		body = json.dumps({"jsonrpc": "2.0", **message}).encode()
++		self._to_write += b"Content-Length: %d\r\n\r\n" % len(body) + body
++		self._write_more()
++
++	def _write_more(self):
++		if self._to_write and not self._writing and self.alive:
++			self._writing = True
++			self._stdin.write_bytes_async(GLib.Bytes.new(self._to_write), GLib.PRIORITY_DEFAULT, None, self._written)
++
++	def _written(self, stream, result):
++		self._writing = False
++		try:
++			n = stream.write_bytes_finish(result)
++		except GLib.Error:
++			if self.alive:
++				self._end()
++			return
++		self._to_write = self._to_write[n:]
++		self._write_more()
++
++	# -- input ----------------------------------------------------------------
++
++	def _read_more(self):
++		self._stdout.read_bytes_async(READ_SIZE, GLib.PRIORITY_DEFAULT, None, self._got_bytes)
++
++	def _got_bytes(self, stream, result):
++		try:
++			data = stream.read_bytes_finish(result).get_data()
++		except GLib.Error:
++			data = None
++		if not self.alive:
++			return
++		if not data: # the server has closed its output
++			self._end()
++			return
++		self._read += data
++		while self.alive and (message := self._next_message()) is not None:
++			self._handle(message)
++		if self.alive:
++			self._read_more()
++
++	def _next_message(self):
++		head, separator, rest = self._read.partition(b"\r\n\r\n")
++		if not separator:
++			return None
++		length = 0
++		for line in head.split(b"\r\n"):
++			name, _, value = line.partition(b":")
++			if name.strip().lower() == b"content-length":
++				length = int(value)
++		if len(rest) < length:
++			return None
++		self._read = rest[length:]
++		return json.loads(rest[:length])
++
++	def _handle(self, message):
++		method = message.get("method")
++		if method is None:
++			callback = self._callbacks.pop(message.get("id"), None)
++			if callback:
++				callback(message.get("result"))
++		elif "id" in message: # a request, which must have an answer
++			result = None
++			if method == "workspace/configuration":
++				result = [self.settings.get(item.get("section")) for item in message["params"]["items"]]
++			self._send({"id": message["id"], "result": result})
+--- a/plugins/codecompletion/meson.build
++++ b/plugins/codecompletion/meson.build
+@@ -0,0 +1,15 @@
++install_data(
++  '__init__.py',
++  'languages.py',
++  'lsp.py',
++  install_dir: get_option('libdir') / 'gedit/plugins/codecompletion',
++)
++
++custom_target(
++  'codecompletion.plugin',
++  input: 'codecompletion.plugin.desktop.in',
++  output: 'codecompletion.plugin',
++  command: msgfmt_plugin_cmd,
++  install: true,
++  install_dir: get_option('libdir') / 'gedit/plugins',
++)

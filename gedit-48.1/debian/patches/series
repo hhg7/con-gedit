@@ -1,0 +1,5 @@
+08_multiarch_fallback.patch
+libpeas-1.38-alpha-was-ported-to-girepository-2.0-this-pa.patch
+debian/build-Assume-libpeas-is-using-libgirepository-2.0.patch
+0001-code-folding.patch
+0002-code-completion.patch

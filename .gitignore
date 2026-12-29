@@ -1,0 +1,31 @@
+# build.sh makes the packages, and unpacks the upstream sources around debian/.
+# The .orig tarballs hold those sources, so only debian/ is tracked.
+/*.deb
+/*.ddeb
+/*.buildinfo
+/*.changes
+/gedit-48.1/*
+!/gedit-48.1/debian/
+/libgedit-gtksourceview-299.5.0/*
+!/libgedit-gtksourceview-299.5.0/debian/
+
+# What dpkg-buildpackage leaves in debian/.
+/*/debian/.debhelper/
+/*/debian/debhelper-build-stamp
+/*/debian/files
+/*/debian/*.debhelper
+/*/debian/*.debhelper.log
+/*/debian/*.substvars
+/*/debian/tmp/
+/*/debian/gedit/
+/*/debian/gedit-common/
+/*/debian/gedit-dev/
+/*/debian/gir1.2-gtksource-300/
+/*/debian/libgedit-gtksourceview-300-3/
+/*/debian/libgedit-gtksourceview-300-common/
+/*/debian/libgedit-gtksourceview-300-doc/
+/*/debian/libgedit-gtksourceview-dev/
+/*/.pc/
+/*/obj-*/
+
+__pycache__/

@@ -1,0 +1,2611 @@
+Description: Collapse the lines between brackets, and indented blocks
+ A column beside the line numbers has a chevron at every line that opens a
+ bracket closed two or more lines later, and at every line with lines indented
+ under it if the file is in a programming or markup language. View > Collapse (Ctrl+{), Expand (Ctrl+}), Collapse All (Ctrl+Alt+[) and
+ Expand All (Ctrl+Alt+]) do the same from the keyboard.
+Author: David E. Condon <dcondon@uidaho.edu>
+Forwarded: no
+Last-Update: 2026-12-29
+---
+--- a/gedit/gedit-app.c
++++ b/gedit/gedit-app.c
+@@ -754,6 +754,10 @@
+ 	add_accelerator (GTK_APPLICATION (application), "win.side-panel", "F9");
+ 	add_accelerator (GTK_APPLICATION (application), "win.bottom-panel", "<Primary>F9");
+ 	add_accelerator (GTK_APPLICATION (application), "win.fullscreen", "F11");
++	add_accelerator (GTK_APPLICATION (application), "win.fold", "<Primary>braceleft");
++	add_accelerator (GTK_APPLICATION (application), "win.unfold", "<Primary>braceright");
++	add_accelerator (GTK_APPLICATION (application), "win.fold-all", "<Primary><Alt>bracketleft");
++	add_accelerator (GTK_APPLICATION (application), "win.unfold-all", "<Primary><Alt>bracketright");
+ 	add_accelerator (GTK_APPLICATION (application), "win.new-tab-group", "<Primary><Alt>N");
+ 	add_accelerator (GTK_APPLICATION (application), "win.previous-tab-group", "<Primary><Shift><Alt>Page_Up");
+ 	add_accelerator (GTK_APPLICATION (application), "win.next-tab-group", "<Primary><Shift><Alt>Page_Down");
+--- a/gedit/gedit-commands-edit.c
++++ b/gedit/gedit-commands-edit.c
+@@ -24,6 +24,7 @@
+ 
+ #include "gedit-commands.h"
+ #include "gedit-commands-private.h"
++#include "gedit-view-private.h"
+ 
+ #include <gtk/gtk.h>
+ 
+@@ -90,7 +91,9 @@
+ 	active_view = gedit_window_get_active_view (window);
+ 	g_return_if_fail (active_view != NULL);
+ 
++	_gedit_view_fold_suspend (_gedit_view_get_fold (active_view));
+ 	tepl_view_cut_clipboard (TEPL_VIEW (active_view));
++	_gedit_view_fold_resume (_gedit_view_get_fold (active_view));
+ 
+ 	gtk_widget_grab_focus (GTK_WIDGET (active_view));
+ }
+@@ -108,7 +111,9 @@
+ 	active_view = gedit_window_get_active_view (window);
+ 	g_return_if_fail (active_view != NULL);
+ 
++	_gedit_view_fold_suspend (_gedit_view_get_fold (active_view));
+ 	tepl_view_copy_clipboard (TEPL_VIEW (active_view));
++	_gedit_view_fold_resume (_gedit_view_get_fold (active_view));
+ 
+ 	gtk_widget_grab_focus (GTK_WIDGET (active_view));
+ }
+--- a/gedit/gedit-commands-private.h
++++ b/gedit/gedit-commands-private.h
+@@ -115,6 +115,18 @@
+ void            _gedit_cmd_view_highlight_mode          (GSimpleAction *action,
+ 							 GVariant      *parameter,
+ 							 gpointer       user_data);
++void            _gedit_cmd_view_fold			(GSimpleAction *action,
++							 GVariant      *parameter,
++							 gpointer       user_data);
++void            _gedit_cmd_view_unfold			(GSimpleAction *action,
++							 GVariant      *parameter,
++							 gpointer       user_data);
++void            _gedit_cmd_view_fold_all		(GSimpleAction *action,
++							 GVariant      *parameter,
++							 gpointer       user_data);
++void            _gedit_cmd_view_unfold_all		(GSimpleAction *action,
++							 GVariant      *parameter,
++							 gpointer       user_data);
+ 
+ void		_gedit_cmd_search_find			(GSimpleAction *action,
+ 							 GVariant      *parameter,
+--- a/gedit/gedit-commands-view.c
++++ b/gedit/gedit-commands-view.c
+@@ -21,6 +21,7 @@
+ 
+ #include "gedit-commands-private.h"
+ #include <tepl/tepl.h>
++#include "gedit-view-private.h"
+ #include "gedit-window-private.h"
+ 
+ void
+@@ -172,4 +173,56 @@
+ 	gtk_widget_show (GTK_WIDGET (dialog));
+ }
+ 
++void
++_gedit_cmd_view_fold (GSimpleAction *action,
++		      GVariant      *parameter,
++		      gpointer       user_data)
++{
++	GeditView *active_view = gedit_window_get_active_view (GEDIT_WINDOW (user_data));
++
++	if (active_view != NULL)
++	{
++		_gedit_view_fold_at_cursor (_gedit_view_get_fold (active_view));
++	}
++}
++
++void
++_gedit_cmd_view_unfold (GSimpleAction *action,
++			GVariant      *parameter,
++			gpointer       user_data)
++{
++	GeditView *active_view = gedit_window_get_active_view (GEDIT_WINDOW (user_data));
++
++	if (active_view != NULL)
++	{
++		_gedit_view_unfold_at_cursor (_gedit_view_get_fold (active_view));
++	}
++}
++
++void
++_gedit_cmd_view_fold_all (GSimpleAction *action,
++			  GVariant      *parameter,
++			  gpointer       user_data)
++{
++	GeditView *active_view = gedit_window_get_active_view (GEDIT_WINDOW (user_data));
++
++	if (active_view != NULL)
++	{
++		_gedit_view_fold_all (_gedit_view_get_fold (active_view));
++	}
++}
++
++void
++_gedit_cmd_view_unfold_all (GSimpleAction *action,
++			    GVariant      *parameter,
++			    gpointer       user_data)
++{
++	GeditView *active_view = gedit_window_get_active_view (GEDIT_WINDOW (user_data));
++
++	if (active_view != NULL)
++	{
++		_gedit_view_unfold_all (_gedit_view_get_fold (active_view));
++	}
++}
++
+ /* ex:set ts=8 noet: */
+--- a/gedit/gedit-fold-scan.c
++++ b/gedit/gedit-fold-scan.c
+@@ -0,0 +1,512 @@
++/*
++ * This file is part of gedit
++ *
++ * Local change, not upstream: debian/patches/0001-code-folding.patch
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program; if not, see <http://www.gnu.org/licenses/>.
++ */
++
++/*Finds the regions of a text that can be collapsed.
++
++This file uses GLib only, so that tests can call it without a display.
++gedit-view-fold.c supplies the comments and strings from the syntax
++highlighting, and hides the lines.*/
++
++#include "gedit-fold-scan.h"
++#include <string.h>
++
++typedef struct
++{
++	gchar closer;
++	gint line;
++	gint offset;
++	gint id; // index into the array of which brackets in code are closed, -1 = in a string
++} Opener;
++
++/*A line that is not blank, as it stands where its first non-blank is.*/
++typedef struct
++{
++	gboolean comment; // starts in a comment
++	gboolean hash;    // one of GEDIT_FOLD_SCAN_HASH_LINES
++	gboolean joined;  // starts in a string of an earlier line, or that line ended in a backslash
++	gboolean closes;  // starts with the bracket that closes opener
++	gint line;
++	gint offset;
++	gint indent;
++	Opener opener;    // the innermost open bracket; its closer is '\0' if there is none
++} Line;
++
++/*A line and those that continue it, or a comment on lines of its own.*/
++typedef struct
++{
++	gboolean comment;
++	gboolean hash;
++	gint line;
++	gint last_line;
++	gint offset;
++	gint indent;
++	gint closes_line; // the line of the bracket that this one starts by closing, -1 = none
++} Statement;
++
++static gchar
++get_closer (gunichar ch)
++{
++	switch (ch)
++	{
++		case '{': return '}';
++		case '(': return ')';
++		case '[': return ']';
++		default: return '\0';
++	}
++}
++
++/*Returns the index of the span that holds offset, or -1. *next is where to
++start looking; it only moves forward, so offsets must not decrease.*/
++static gint
++find_span (const GArray *spans,
++	   guint        *next,
++	   gint          offset)
++{
++	if (spans == NULL)
++	{
++		return -1;
++	}
++
++	while (*next < spans->len &&
++	       g_array_index (spans, GeditFoldSpan, *next).end <= offset)
++	{
++		(*next)++;
++	}
++
++	if (*next < spans->len &&
++	    g_array_index (spans, GeditFoldSpan, *next).start <= offset)
++	{
++		return *next;
++	}
++
++	return -1;
++}
++
++static void
++add_region (GArray *regions,
++	    gint    start_line,
++	    gint    last_line,
++	    gint    open_offset,
++	    gint    close_offset)
++{
++	GeditFoldRegion region;
++
++	if (last_line <= start_line)
++	{
++		return;
++	}
++
++	region.start_line = start_line;
++	region.last_line = last_line;
++	region.open_offset = open_offset;
++	region.close_offset = close_offset;
++	g_array_append_val (regions, region);
++}
++
++/*Closes the nearest opener that fits, and drops the unclosed ones inside it.
++
++A ")" or "]" never reaches past a "{", so that a stray one, such as in a
++regular expression that the highlighting does not mark, cannot undo the block
++around it.*/
++static void
++close_bracket (GArray *stack,
++	       GArray *regions,
++	       GArray *closed,
++	       gchar   closer,
++	       gint    line,
++	       gint    offset)
++{
++	guint i;
++
++	for (i = stack->len; i > 0; i--)
++	{
++		Opener opener = g_array_index (stack, Opener, i - 1);
++
++		if (opener.closer == closer)
++		{
++			/* The line with the closing bracket stays visible. */
++			add_region (regions, opener.line, line - 1, opener.offset, offset);
++
++			if (opener.id != -1)
++			{
++				g_array_index (closed, gboolean, opener.id) = TRUE;
++			}
++
++			g_array_set_size (stack, i - 1);
++			return;
++		}
++
++		if (opener.closer == '}')
++		{
++			return;
++		}
++	}
++}
++
++/*Whether line continues statement, which is the last one before it.
++
++A bracket that is never closed continues nothing. There is one while its closing
++bracket is still to be typed, and in prose such as "[0, 1)".*/
++static gboolean
++continues_statement (const Line         *line,
++		     const Statement    *statement,
++		     const GArray       *closed,
++		     GeditFoldScanFlags  flags)
++{
++	if (line->joined)
++	{
++		return TRUE;
++	}
++
++	if (line->opener.closer == '\0' ||
++	    !g_array_index (closed, gboolean, line->opener.id))
++	{
++		return FALSE;
++	}
++
++	if ((flags & GEDIT_FOLD_SCAN_PYTHON) != 0)
++	{
++		return TRUE;
++	}
++
++	/* Braces hold statements. In parentheses, lines after a nested block
++	 * stand alone, or they would count as part of the block's last line.
++	 */
++	return (flags & GEDIT_FOLD_SCAN_LISP) == 0 &&
++	       line->opener.closer != '}' &&
++	       !line->closes &&
++	       line->opener.line >= statement->line;
++}
++
++static GArray *
++get_statements (const GArray       *lines,
++		const GArray       *closed,
++		GeditFoldScanFlags  flags)
++{
++	GArray *statements = g_array_new (FALSE, FALSE, sizeof (Statement));
++	guint i;
++
++	for (i = 0; i < lines->len; i++)
++	{
++		const Line *line = &g_array_index (lines, Line, i);
++		Statement statement;
++
++		if (statements->len > 0)
++		{
++			Statement *last = &g_array_index (statements, Statement, statements->len - 1);
++
++			if (continues_statement (line, last, closed, flags))
++			{
++				last->last_line = line->line;
++				continue;
++			}
++		}
++
++		statement.comment = line->comment;
++		statement.hash = line->hash;
++		statement.line = line->line;
++		statement.last_line = line->line;
++		statement.offset = line->offset;
++		statement.indent = line->indent;
++		statement.closes_line = line->closes ? line->opener.line : -1;
++		g_array_append_val (statements, statement);
++	}
++
++	return statements;
++}
++
++static void
++add_indented_blocks (GArray *regions,
++		     GArray *statements)
++{
++	guint i;
++
++	for (i = 0; i < statements->len; i++)
++	{
++		const Statement *header = &g_array_index (statements, Statement, i);
++		gint last_line = -1; // -1 = no statement is indented under the header
++		guint j;
++
++		if (header->comment || header->hash)
++		{
++			continue;
++		}
++
++		for (j = i + 1; j < statements->len; j++)
++		{
++			const Statement *statement = &g_array_index (statements, Statement, j);
++
++			if (statement->indent > header->indent)
++			{
++				/* A comment belongs to a block but does not open one. */
++				if ((!statement->comment && !statement->hash) || last_line != -1)
++				{
++					last_line = statement->last_line;
++
++					/* The line that closes the header's bracket stays visible,
++					 * even if it is indented.
++					 */
++					if (statement->closes_line == header->line)
++					{
++						last_line = statement->line - 1;
++					}
++				}
++			}
++			else if (!statement->comment && !(statement->hash && last_line != -1))
++			{
++				/* An #ifdef at the margin may stand in a block. What is
++				 * indented after it is not under the header if nothing is
++				 * before it.
++				 */
++				break;
++			}
++		}
++
++		if (last_line != -1)
++		{
++			add_region (regions, header->line, last_line, header->offset, -1);
++		}
++	}
++}
++
++/*Orders by start_line, with the longest region of a line first. Between a block
++and a bracket that hide the same lines, the bracket is first.*/
++static gint
++compare_regions (gconstpointer a,
++		 gconstpointer b)
++{
++	const GeditFoldRegion *region_a = a;
++	const GeditFoldRegion *region_b = b;
++
++	if (region_a->start_line != region_b->start_line)
++	{
++		return region_a->start_line < region_b->start_line ? -1 : 1;
++	}
++
++	if (region_a->last_line != region_b->last_line)
++	{
++		return region_a->last_line > region_b->last_line ? -1 : 1;
++	}
++
++	if ((region_a->close_offset == -1) != (region_b->close_offset == -1))
++	{
++		return region_a->close_offset == -1 ? 1 : -1;
++	}
++
++	return region_a->open_offset - region_b->open_offset;
++}
++
++static void
++keep_longest_of_each_line (GArray *regions)
++{
++	guint n_kept = 0;
++	guint i;
++
++	g_array_sort (regions, compare_regions);
++
++	for (i = 0; i < regions->len; i++)
++	{
++		GeditFoldRegion region = g_array_index (regions, GeditFoldRegion, i);
++
++		if (n_kept == 0 ||
++		    g_array_index (regions, GeditFoldRegion, n_kept - 1).start_line != region.start_line)
++		{
++			g_array_index (regions, GeditFoldRegion, n_kept) = region;
++			n_kept++;
++		}
++	}
++
++	g_array_set_size (regions, n_kept);
++}
++
++/*Returns the regions of text, a GArray of GeditFoldRegion, at most one for each
++start_line and in the order of the lines.
++
++comments and strings are GArrays of GeditFoldSpan in the order of the text, or
++NULL. Brackets in comments do not count. A bracket in a string pairs only with
++one in the same string, which is what makes a Perl qw( ) list foldable.
++
++tab_width is the number of columns between tab stops.
++
++Lines end where GtkTextBuffer ends them, at \n, \r, \r\n and U+2029, because the
++caller hides lines by their number in the buffer.*/
++GArray *
++_gedit_fold_scan (const gchar        *text,
++		  const GArray       *comments,
++		  const GArray       *strings,
++		  gint                tab_width,
++		  GeditFoldScanFlags  flags)
++{
++	GArray *regions;
++	GArray *code_stack;
++	GArray *string_stack;
++	GArray *closed; // gboolean, one for each bracket opened in code
++	GArray *lines;
++	guint next_comment = 0;
++	guint next_string = 0;
++	gint stack_string = -1; // the string that string_stack is about, -1 = none
++	gint line = 0;
++	gint offset = 0;
++	gint line_offset = 0;
++	gint indent = 0;
++	gboolean at_line_start = TRUE; // only blanks so far on this line
++	gboolean escaped = FALSE;      // an odd number of backslashes comes just before
++	gboolean continued = FALSE;    // the previous line ended in a backslash
++	const gchar *p;
++
++	g_return_val_if_fail (text != NULL, NULL);
++	g_return_val_if_fail (tab_width > 0, NULL);
++
++	regions = g_array_new (FALSE, FALSE, sizeof (GeditFoldRegion));
++	code_stack = g_array_new (FALSE, FALSE, sizeof (Opener));
++	string_stack = g_array_new (FALSE, FALSE, sizeof (Opener));
++	closed = g_array_new (FALSE, FALSE, sizeof (gboolean));
++	lines = g_array_new (FALSE, FALSE, sizeof (Line));
++
++	for (p = text; *p != '\0'; p = g_utf8_next_char (p), offset++)
++	{
++		gunichar ch = g_utf8_get_char (p);
++		gint comment = find_span (comments, &next_comment, offset);
++		gint string = find_span (strings, &next_string, offset);
++		gchar closer;
++
++		if (ch == '\n' || ch == '\r' || ch == 0x2029)
++		{
++			if (ch == '\r' && p[1] == '\n')
++			{
++				continue;
++			}
++
++			continued = escaped && comment == -1;
++			escaped = FALSE;
++			at_line_start = TRUE;
++			line_offset = offset + 1;
++			indent = 0;
++			line++;
++			continue;
++		}
++
++		if (at_line_start && ch == ' ')
++		{
++			indent++;
++			continue;
++		}
++
++		if (at_line_start && ch == '\t')
++		{
++			indent += tab_width - indent % tab_width;
++			continue;
++		}
++
++		if (at_line_start && (flags & GEDIT_FOLD_SCAN_INDENT) != 0)
++		{
++			Line start = { 0 };
++
++			start.comment = comment != -1 ||
++				(ch == '#' && (flags & GEDIT_FOLD_SCAN_PYTHON) != 0);
++			start.hash = comment == -1 && ch == '#' &&
++				(flags & GEDIT_FOLD_SCAN_HASH_LINES) != 0;
++			start.joined = continued ||
++				(string != -1 &&
++				 g_array_index (strings, GeditFoldSpan, string).start < line_offset);
++			start.line = line;
++			start.offset = offset;
++			start.indent = indent;
++
++			if (code_stack->len > 0)
++			{
++				start.opener = g_array_index (code_stack, Opener, code_stack->len - 1);
++				start.closes = comment == -1 && string == -1 &&
++					ch == (guchar) start.opener.closer;
++			}
++
++			g_array_append_val (lines, start);
++		}
++
++		at_line_start = FALSE;
++
++		if (ch == '\\')
++		{
++			escaped = !escaped;
++			continue;
++		}
++
++		if (escaped)
++		{
++			escaped = FALSE;
++
++			if ((flags & GEDIT_FOLD_SCAN_BACKSLASH_CODE) == 0 || string != -1)
++			{
++				continue;
++			}
++		}
++
++		if (comment != -1)
++		{
++			continue;
++		}
++
++		if (string != -1 && string != stack_string)
++		{
++			g_array_set_size (string_stack, 0);
++			stack_string = string;
++		}
++
++		closer = get_closer (ch);
++
++		if (closer != '\0')
++		{
++			Opener opener = { closer, line, offset, -1 };
++
++			if (string == -1)
++			{
++				gboolean is_closed = FALSE;
++
++				opener.id = closed->len;
++				g_array_append_val (closed, is_closed);
++			}
++
++			g_array_append_val (string != -1 ? string_stack : code_stack, opener);
++		}
++		else if (ch == '}' || ch == ')' || ch == ']')
++		{
++			close_bracket (string != -1 ? string_stack : code_stack,
++				       regions, closed, (gchar) ch, line, offset);
++		}
++	}
++
++	if ((flags & GEDIT_FOLD_SCAN_INDENT) != 0)
++	{
++		GArray *statements = get_statements (lines, closed, flags);
++
++		add_indented_blocks (regions, statements);
++		g_array_free (statements, TRUE);
++	}
++
++	keep_longest_of_each_line (regions);
++
++	g_array_free (code_stack, TRUE);
++	g_array_free (string_stack, TRUE);
++	g_array_free (closed, TRUE);
++	g_array_free (lines, TRUE);
++
++	return regions;
++}
++
++/* ex:set ts=8 noet: */
+--- a/gedit/gedit-fold-scan.h
++++ b/gedit/gedit-fold-scan.h
+@@ -0,0 +1,68 @@
++/*
++ * This file is part of gedit
++ *
++ * Local change, not upstream: debian/patches/0001-code-folding.patch
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program; if not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef GEDIT_FOLD_SCAN_H
++#define GEDIT_FOLD_SCAN_H
++
++#include <glib.h>
++
++G_BEGIN_DECLS
++
++typedef enum
++{
++	GEDIT_FOLD_SCAN_DEFAULT = 0,              // brackets only
++	GEDIT_FOLD_SCAN_INDENT = 1 << 0,          // also indented blocks
++	GEDIT_FOLD_SCAN_BACKSLASH_CODE = 1 << 1,  // "\(" opens a bracket, as in R's \(x) lambda
++
++	/* These three only matter with GEDIT_FOLD_SCAN_INDENT. */
++	GEDIT_FOLD_SCAN_PYTHON = 1 << 2,          // all lines in any bracket continue the first one
++	GEDIT_FOLD_SCAN_LISP = 1 << 3,            // no line in a bracket does: code is all brackets
++	GEDIT_FOLD_SCAN_HASH_LINES = 1 << 4       // lines that start with # neither open nor end a block
++} GeditFoldScanFlags;
++
++/*A stretch of text in one syntax class, in characters from the start of the
++text; end is the first character after it.*/
++typedef struct
++{
++	gint start;
++	gint end;
++} GeditFoldSpan;
++
++/*Lines that can be collapsed. start_line stays visible; the lines after it, up
++to and including last_line, are the ones to hide. Lines count from 0 and
++offsets are in characters.*/
++typedef struct
++{
++	gint start_line;
++	gint last_line;
++	gint open_offset;  // the opening bracket, or the first non-blank of start_line
++	gint close_offset; // the closing bracket, or -1 for an indented block
++} GeditFoldRegion;
++
++GArray *	_gedit_fold_scan	(const gchar        *text,
++					 const GArray       *comments,
++					 const GArray       *strings,
++					 gint                tab_width,
++					 GeditFoldScanFlags  flags);
++
++G_END_DECLS
++
++#endif /* GEDIT_FOLD_SCAN_H */
++
++/* ex:set ts=8 noet: */
+--- a/gedit/gedit-view.c
++++ b/gedit/gedit-view.c
+@@ -20,6 +20,7 @@
+  */
+ 
+ #include "gedit-view.h"
++#include "gedit-view-private.h"
+ #include <libpeas/peas-extension-set.h>
+ #include "gedit-view-activatable.h"
+ #include "gedit-plugins-engine.h"
+@@ -47,6 +48,8 @@
+ 	TeplSignalGroup *file_signal_group;
+ 
+ 	TeplSettingsBindingGroup *settings_binding_group;
++
++	GeditViewFold *fold;
+ };
+ 
+ enum
+@@ -125,6 +128,9 @@
+ 						 view));
+ 
+ 	update_editable (view);
++
++	_gedit_view_fold_free (view->priv->fold);
++	view->priv->fold = _gedit_view_fold_new (GTK_SOURCE_VIEW (view));
+ }
+ 
+ static void
+@@ -151,6 +157,15 @@
+ 	return target;
+ }
+ 
++/* The view that a drag comes from, if it is one. */
++static GeditView *
++get_drag_source (GdkDragContext *context)
++{
++	GtkWidget *source = gtk_drag_get_source_widget (context);
++
++	return GEDIT_IS_VIEW (source) ? GEDIT_VIEW (source) : NULL;
++}
++
+ static gboolean
+ gedit_view_drag_motion (GtkWidget      *widget,
+ 			GdkDragContext *context,
+@@ -251,12 +266,32 @@
+ 		}
+ 		default:
+ 		{
++			GeditView *view = GEDIT_VIEW (widget);
++			GeditView *source = get_drag_source (context);
++
++			/* GTK copies the text out of the source here, when that
++			 * is in the same process.
++			 */
++			g_object_ref (view);
++			_gedit_view_fold_suspend (view->priv->fold);
++			if (source != NULL && source != view)
++			{
++				_gedit_view_fold_suspend (source->priv->fold);
++			}
++
+ 			GTK_WIDGET_CLASS (gedit_view_parent_class)->drag_data_received (widget,
+ 											context,
+ 											x, y,
+ 											selection_data,
+ 											info,
+ 											timestamp);
++
++			if (source != NULL && source != view)
++			{
++				_gedit_view_fold_resume (source->priv->fold);
++			}
++			_gedit_view_fold_resume (view->priv->fold);
++			g_object_unref (view);
+ 			break;
+ 		}
+ 	}
+@@ -310,6 +345,66 @@
+ }
+ 
+ static void
++gedit_view_drag_data_get (GtkWidget        *widget,
++			  GdkDragContext   *context,
++			  GtkSelectionData *selection_data,
++			  guint             info,
++			  guint             timestamp)
++{
++	GeditView *view = GEDIT_VIEW (widget);
++
++	_gedit_view_fold_suspend (view->priv->fold);
++	GTK_WIDGET_CLASS (gedit_view_parent_class)->drag_data_get (widget,
++								   context,
++								   selection_data,
++								   info,
++								   timestamp);
++	_gedit_view_fold_resume (view->priv->fold);
++}
++
++static gboolean
++gedit_view_button_press_event (GtkWidget      *widget,
++			       GdkEventButton *event)
++{
++	if (_gedit_view_fold_button_press (GEDIT_VIEW (widget)->priv->fold, event))
++	{
++		return GDK_EVENT_STOP;
++	}
++
++	return GTK_WIDGET_CLASS (gedit_view_parent_class)->button_press_event (widget, event);
++}
++
++static void
++gedit_view_copy_clipboard (GtkTextView *text_view)
++{
++	GeditView *view = GEDIT_VIEW (text_view);
++
++	_gedit_view_fold_suspend (view->priv->fold);
++	GTK_TEXT_VIEW_CLASS (gedit_view_parent_class)->copy_clipboard (text_view);
++	_gedit_view_fold_resume (view->priv->fold);
++}
++
++static void
++gedit_view_cut_clipboard (GtkTextView *text_view)
++{
++	GeditView *view = GEDIT_VIEW (text_view);
++
++	_gedit_view_fold_suspend (view->priv->fold);
++	GTK_TEXT_VIEW_CLASS (gedit_view_parent_class)->cut_clipboard (text_view);
++	_gedit_view_fold_resume (view->priv->fold);
++}
++
++static void
++gedit_view_draw_layer (GtkTextView      *text_view,
++		       GtkTextViewLayer  layer,
++		       cairo_t          *cr)
++{
++	GTK_TEXT_VIEW_CLASS (gedit_view_parent_class)->draw_layer (text_view, layer, cr);
++
++	_gedit_view_fold_draw (GEDIT_VIEW (text_view)->priv->fold, layer, cr);
++}
++
++static void
+ extension_added (PeasExtensionSet *extensions,
+ 		 PeasPluginInfo   *info,
+ 		 PeasExtension    *exten,
+@@ -469,6 +564,9 @@
+ 	 */
+ 	g_signal_handlers_disconnect_by_func (view, buffer_notify_cb, NULL);
+ 
++	_gedit_view_fold_free (view->priv->fold);
++	view->priv->fold = NULL;
++
+ 	G_OBJECT_CLASS (gedit_view_parent_class)->dispose (object);
+ }
+ 
+@@ -498,11 +596,16 @@
+ 	widget_class->drag_motion = gedit_view_drag_motion;
+ 	widget_class->drag_data_received = gedit_view_drag_data_received;
+ 	widget_class->drag_drop = gedit_view_drag_drop;
++	widget_class->drag_data_get = gedit_view_drag_data_get;
++	widget_class->button_press_event = gedit_view_button_press_event;
+ 
+ 	widget_class->realize = gedit_view_realize;
+ 	widget_class->unrealize = gedit_view_unrealize;
+ 
+ 	text_view_class->create_buffer = gedit_view_create_buffer;
++	text_view_class->copy_clipboard = gedit_view_copy_clipboard;
++	text_view_class->cut_clipboard = gedit_view_cut_clipboard;
++	text_view_class->draw_layer = gedit_view_draw_layer;
+ 
+ 	/**
+ 	 * GeditView::drop-uris:
+@@ -624,4 +727,12 @@
+ 			     NULL);
+ }
+ 
++GeditViewFold *
++_gedit_view_get_fold (GeditView *view)
++{
++	g_return_val_if_fail (GEDIT_IS_VIEW (view), NULL);
++
++	return view->priv->fold;
++}
++
+ /* ex:set ts=8 noet: */
+--- a/gedit/gedit-view-fold.c
++++ b/gedit/gedit-view-fold.c
+@@ -0,0 +1,1427 @@
++/*
++ * This file is part of gedit
++ *
++ * Local change, not upstream: debian/patches/0001-code-folding.patch
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program; if not, see <http://www.gnu.org/licenses/>.
++ */
++
++/*Code folding: collapses the lines between brackets, and indented blocks.
++
++gedit-fold-scan.c finds the regions. A collapsed region is a Fold, two marks in
++the buffer; its lines carry a tag that makes them invisible. The text stays in
++the buffer, so saving, undo and plugins see all of it.
++
++GTK drops invisible text whenever it hands text to a clipboard or a drag. The
++callers in gedit-view.c and gedit-commands-edit.c therefore wrap those
++operations in _gedit_view_fold_suspend() and _gedit_view_fold_resume(), and
++update_primary() provides the X11 primary selection.
++
++This relies on three local changes to libgedit-gtksourceview, in its
++debian/patches: 0001 makes search look at invisible text, 0002 keeps the gutter
++quick, and 0003 marks comments and strings.*/
++
++#include "gedit-view-fold.h"
++#include <math.h>
++#include "gedit-fold-scan.h"
++
++/*Width of the gutter column, in pixels. Chosen by eye.*/
++#define GUTTER_WIDTH 16
++
++/*Half the length of a chevron's longer side, in pixels. Chosen by eye.*/
++#define CHEVRON_SIZE 4.0
++
++/*Opacity of the chevron of an expanded region, which is there to be found but
++should not compete with the text, and of the tint on a collapsed line. Chosen
++by eye.*/
++#define EXPANDED_ALPHA 0.45
++#define TINT_ALPHA 0.3
++
++/*A scan that took t microseconds is repeated no sooner than SCAN_REST * t
++later, so scanning takes at most about 5% of the time while a file loads or
++someone types. SCAN_REST_MAX, in milliseconds, keeps huge files from going
++without folding.*/
++#define SCAN_REST 20
++#define SCAN_REST_MAX 2000
++
++#define ELLIPSIS "\xe2\x8b\xaf" // U+22EF MIDLINE HORIZONTAL ELLIPSIS
++
++typedef struct
++{
++	GtkTextMark *open;  // the opening bracket, or the first non-blank of the header
++	GtkTextMark *close; // the closing bracket, or somewhere on the last hidden line
++	gboolean bracket;   // FALSE = indented block, whose last line is hidden
++} Fold;
++
++struct _GeditViewFold
++{
++	GtkTextView *view; // not owned; the view owns this struct
++	GtkTextBuffer *buffer;
++	GtkTextTag *tag;
++	GtkSourceGutterRenderer *renderer;
++
++	GArray *regions; // of GeditFoldRegion, by start_line
++	GList *folds;    // of Fold, in no order
++
++	guint scan_id;
++	gint64 scan_time; // microseconds the last scan took
++	gint suspended;   // > 0 = all text is visible for now
++	guint tags_stale : 1; // a fold went away in the middle of a deletion
++};
++
++typedef struct
++{
++	GtkSourceGutterRenderer parent;
++	GeditViewFold *fold; // NULL once the view has freed it
++} GeditFoldRenderer;
++
++typedef struct
++{
++	GtkSourceGutterRendererClass parent_class;
++} GeditFoldRendererClass;
++
++static GType gedit_fold_renderer_get_type (void);
++
++G_DEFINE_TYPE (GeditFoldRenderer, gedit_fold_renderer, GTK_SOURCE_TYPE_GUTTER_RENDERER)
++
++static void schedule_scan (GeditViewFold *fold);
++
++static gint
++get_mark_line (GeditViewFold *fold,
++	       GtkTextMark   *mark)
++{
++	GtkTextIter iter;
++
++	gtk_text_buffer_get_iter_at_mark (fold->buffer, &iter, mark);
++	return gtk_text_iter_get_line (&iter);
++}
++
++static gunichar
++get_mark_char (GeditViewFold *fold,
++	       GtkTextMark   *mark)
++{
++	GtkTextIter iter;
++
++	gtk_text_buffer_get_iter_at_mark (fold->buffer, &iter, mark);
++	return gtk_text_iter_get_char (&iter);
++}
++
++/*Gives the lines that a fold hides. *last < *first when there are none left.*/
++static void
++get_hidden_lines (GeditViewFold *fold,
++		  const Fold    *item,
++		  gint          *first,
++		  gint          *last)
++{
++	*first = get_mark_line (fold, item->open) + 1;
++	*last = get_mark_line (fold, item->close) - (item->bracket ? 1 : 0);
++}
++
++/*Whether iter is in, or at the end of, hidden text. The start of the first
++visible line after a fold is not.*/
++static gboolean
++is_hidden (GeditViewFold     *fold,
++	   const GtkTextIter *iter)
++{
++	GtkTextIter before;
++
++	if (gtk_text_iter_has_tag (iter, fold->tag))
++	{
++		return TRUE;
++	}
++
++	before = *iter;
++	return !gtk_text_iter_starts_line (iter) &&
++	       gtk_text_iter_backward_char (&before) &&
++	       gtk_text_iter_has_tag (&before, fold->tag);
++}
++
++/*Whether the end of a line is hidden. An edit to a hidden line leaves its end
++hidden; a line that someone just typed has none.*/
++static gboolean
++is_line_hidden (GeditViewFold *fold,
++		gint           line)
++{
++	GtkTextIter iter;
++
++	gtk_text_buffer_get_iter_at_line (fold->buffer, &iter, line);
++
++	if (!gtk_text_iter_ends_line (&iter))
++	{
++		gtk_text_iter_forward_to_line_end (&iter);
++	}
++
++	return is_hidden (fold, &iter);
++}
++
++static Fold *
++get_fold_at_line (GeditViewFold *fold,
++		  gint           line)
++{
++	GList *l;
++
++	for (l = fold->folds; l != NULL; l = l->next)
++	{
++		Fold *item = l->data;
++
++		if (get_mark_line (fold, item->open) == line)
++		{
++			return item;
++		}
++	}
++
++	return NULL;
++}
++
++static const GeditFoldRegion *
++get_region_at_line (GeditViewFold *fold,
++		    gint           line)
++{
++	guint low = 0;
++	guint high = fold->regions->len;
++
++	while (low < high)
++	{
++		guint middle = low + (high - low) / 2;
++		const GeditFoldRegion *region = &g_array_index (fold->regions, GeditFoldRegion, middle);
++
++		if (region->start_line == line)
++		{
++			return region;
++		}
++
++		if (region->start_line < line)
++		{
++			low = middle + 1;
++		}
++		else
++		{
++			high = middle;
++		}
++	}
++
++	return NULL;
++}
++
++static void
++add_fold (GeditViewFold         *fold,
++	  const GeditFoldRegion *region)
++{
++	Fold *item = g_new0 (Fold, 1);
++	GtkTextIter open;
++	GtkTextIter close;
++
++	item->bracket = region->close_offset != -1;
++	gtk_text_buffer_get_iter_at_offset (fold->buffer, &open, region->open_offset);
++
++	if (item->bracket)
++	{
++		gtk_text_buffer_get_iter_at_offset (fold->buffer, &close, region->close_offset);
++	}
++	else
++	{
++		gtk_text_buffer_get_iter_at_line (fold->buffer, &close, region->last_line);
++	}
++
++	/* Right gravity: text typed in front of a bracket pushes the mark along. */
++	item->open = gtk_text_buffer_create_mark (fold->buffer, NULL, &open, FALSE);
++	item->close = gtk_text_buffer_create_mark (fold->buffer, NULL, &close, FALSE);
++
++	fold->folds = g_list_prepend (fold->folds, item);
++}
++
++static void
++remove_fold (GeditViewFold *fold,
++	     Fold          *item)
++{
++	fold->folds = g_list_remove (fold->folds, item);
++	gtk_text_buffer_delete_mark (fold->buffer, item->open);
++	gtk_text_buffer_delete_mark (fold->buffer, item->close);
++	g_free (item);
++}
++
++static void
++queue_draw (GeditViewFold *fold)
++{
++	gtk_widget_queue_draw (GTK_WIDGET (fold->view));
++	gtk_source_gutter_renderer_queue_draw (fold->renderer);
++}
++
++static void
++primary_get_cb (GtkClipboard     *clipboard,
++		GtkSelectionData *selection_data,
++		guint             info,
++		gpointer          owner)
++{
++	GtkTextBuffer *buffer = GTK_TEXT_BUFFER (owner);
++	GtkTextIter start;
++	GtkTextIter end;
++
++	if (gtk_text_buffer_get_selection_bounds (buffer, &start, &end))
++	{
++		gchar *text = gtk_text_iter_get_text (&start, &end);
++
++		gtk_selection_data_set_text (selection_data, text, -1);
++		g_free (text);
++	}
++}
++
++/*Drops the selection once another program has the primary selection, as GTK's
++clipboard_clear_selection_cb() in gtktextbuffer.c does.*/
++static void
++primary_clear_cb (GtkClipboard *clipboard,
++		  gpointer      owner)
++{
++	GtkTextBuffer *buffer = GTK_TEXT_BUFFER (owner);
++	GtkTextIter insert;
++
++	if (gtk_text_buffer_get_has_selection (buffer))
++	{
++		gtk_text_buffer_get_iter_at_mark (buffer, &insert, gtk_text_buffer_get_insert (buffer));
++		gtk_text_buffer_move_mark (buffer, gtk_text_buffer_get_selection_bound (buffer), &insert);
++	}
++}
++
++/*Makes a middle click paste the hidden part of the selection as well.
++
++GTK has just claimed the primary selection for the buffer, with a callback that
++leaves invisible text out. Claiming it again for the same owner replaces the
++callback without clearing the selection.*/
++static void
++update_primary (GeditViewFold *fold)
++{
++	static const GtkTargetEntry no_targets[1];
++	GtkClipboard *clipboard;
++	GtkTargetList *list;
++	GtkTargetEntry *targets;
++	gint n_targets;
++	GtkTextIter start;
++	GtkTextIter end;
++
++	if (fold->folds == NULL ||
++	    !gtk_widget_get_realized (GTK_WIDGET (fold->view)) ||
++	    !gtk_text_buffer_get_selection_bounds (fold->buffer, &start, &end))
++	{
++		return;
++	}
++
++	clipboard = gtk_widget_get_clipboard (GTK_WIDGET (fold->view), GDK_SELECTION_PRIMARY);
++
++	if (gtk_clipboard_get_owner (clipboard) != G_OBJECT (fold->buffer))
++	{
++		return;
++	}
++
++	if (!gtk_text_iter_has_tag (&start, fold->tag) &&
++	    (!gtk_text_iter_forward_to_tag_toggle (&start, fold->tag) ||
++	     gtk_text_iter_compare (&start, &end) >= 0))
++	{
++		return;
++	}
++
++	list = gtk_target_list_new (no_targets, 0);
++	gtk_target_list_add_text_targets (list, 0);
++	targets = gtk_target_table_new_from_list (list, &n_targets);
++
++	gtk_clipboard_set_with_owner (clipboard, targets, n_targets,
++				      primary_get_cb, primary_clear_cb,
++				      G_OBJECT (fold->buffer));
++
++	gtk_target_table_free (targets, n_targets);
++	gtk_target_list_unref (list);
++}
++
++static gint
++compare_spans (gconstpointer a,
++	       gconstpointer b)
++{
++	return ((const GeditFoldSpan *) a)->start - ((const GeditFoldSpan *) b)->start;
++}
++
++/*Returns the text that the folds hide, as spans that neither touch nor
++overlap.*/
++static GArray *
++get_wanted_spans (GeditViewFold *fold)
++{
++	GArray *spans = g_array_new (FALSE, FALSE, sizeof (GeditFoldSpan));
++	guint n_merged = 0;
++	GList *l;
++	guint i;
++
++	for (l = fold->folds; l != NULL; l = l->next)
++	{
++		GeditFoldSpan span;
++		GtkTextIter iter;
++		gint first;
++		gint last;
++
++		get_hidden_lines (fold, l->data, &first, &last);
++
++		if (last < first)
++		{
++			continue;
++		}
++
++		gtk_text_buffer_get_iter_at_line (fold->buffer, &iter, first);
++		span.start = gtk_text_iter_get_offset (&iter);
++		gtk_text_iter_set_line (&iter, last);
++		gtk_text_iter_forward_line (&iter); // to the end of the text from the last line
++		span.end = gtk_text_iter_get_offset (&iter);
++
++		g_array_append_val (spans, span);
++	}
++
++	g_array_sort (spans, compare_spans);
++
++	for (i = 0; i < spans->len; i++)
++	{
++		GeditFoldSpan span = g_array_index (spans, GeditFoldSpan, i);
++		GeditFoldSpan *merged = NULL;
++
++		if (n_merged > 0)
++		{
++			merged = &g_array_index (spans, GeditFoldSpan, n_merged - 1);
++		}
++
++		if (merged != NULL && span.start <= merged->end)
++		{
++			merged->end = MAX (merged->end, span.end);
++		}
++		else
++		{
++			g_array_index (spans, GeditFoldSpan, n_merged) = span;
++			n_merged++;
++		}
++	}
++
++	g_array_set_size (spans, n_merged);
++	return spans;
++}
++
++/*Returns the spans that carry tag, or NULL for a tag that is not in use.*/
++static GArray *
++get_tagged_spans (GtkTextBuffer *buffer,
++		  GtkTextTag    *tag)
++{
++	GArray *spans;
++	GtkTextIter iter;
++
++	if (tag == NULL)
++	{
++		return NULL;
++	}
++
++	spans = g_array_new (FALSE, FALSE, sizeof (GeditFoldSpan));
++	gtk_text_buffer_get_start_iter (buffer, &iter);
++
++	if (!gtk_text_iter_starts_tag (&iter, tag) &&
++	    !gtk_text_iter_forward_to_tag_toggle (&iter, tag))
++	{
++		return spans;
++	}
++
++	while (!gtk_text_iter_is_end (&iter))
++	{
++		GeditFoldSpan span;
++
++		span.start = gtk_text_iter_get_offset (&iter);
++		gtk_text_iter_forward_to_tag_toggle (&iter, tag);
++		span.end = gtk_text_iter_get_offset (&iter);
++		g_array_append_val (spans, span);
++
++		if (!gtk_text_iter_forward_to_tag_toggle (&iter, tag))
++		{
++			break;
++		}
++	}
++
++	return spans;
++}
++
++static gboolean
++has_span (const GArray        *spans,
++	  const GeditFoldSpan *span)
++{
++	guint low = 0;
++	guint high = spans->len;
++
++	while (low < high)
++	{
++		guint middle = low + (high - low) / 2;
++		const GeditFoldSpan *other = &g_array_index (spans, GeditFoldSpan, middle);
++
++		if (other->start == span->start)
++		{
++			return other->end == span->end;
++		}
++
++		if (other->start < span->start)
++		{
++			low = middle + 1;
++		}
++		else
++		{
++			high = middle;
++		}
++	}
++
++	return FALSE;
++}
++
++/*Hides the lines of all folds and shows all others. Spans that are right
++already are left alone, because GTK lays out again whatever a tag touches.*/
++static void
++apply_tags (GeditViewFold *fold)
++{
++	GArray *wanted;
++	GArray *tagged;
++	GtkTextIter start;
++	GtkTextIter end;
++	gboolean changed = FALSE;
++	guint i;
++
++	if (fold->suspended > 0)
++	{
++		return;
++	}
++
++	fold->tags_stale = FALSE;
++	wanted = get_wanted_spans (fold);
++	tagged = get_tagged_spans (fold->buffer, fold->tag);
++
++	for (i = 0; i < tagged->len; i++)
++	{
++		const GeditFoldSpan *span = &g_array_index (tagged, GeditFoldSpan, i);
++
++		if (!has_span (wanted, span))
++		{
++			gtk_text_buffer_get_iter_at_offset (fold->buffer, &start, span->start);
++			gtk_text_buffer_get_iter_at_offset (fold->buffer, &end, span->end);
++			gtk_text_buffer_remove_tag (fold->buffer, fold->tag, &start, &end);
++			changed = TRUE;
++		}
++	}
++
++	for (i = 0; i < wanted->len; i++)
++	{
++		const GeditFoldSpan *span = &g_array_index (wanted, GeditFoldSpan, i);
++
++		if (!has_span (tagged, span))
++		{
++			gtk_text_buffer_get_iter_at_offset (fold->buffer, &start, span->start);
++			gtk_text_buffer_get_iter_at_offset (fold->buffer, &end, span->end);
++			gtk_text_buffer_apply_tag (fold->buffer, fold->tag, &start, &end);
++			changed = TRUE;
++		}
++	}
++
++	g_array_free (wanted, TRUE);
++	g_array_free (tagged, TRUE);
++
++	if (changed)
++	{
++		update_primary (fold);
++		queue_draw (fold);
++	}
++}
++
++/*Expands every fold that hides line.*/
++static void
++reveal_line (GeditViewFold *fold,
++	     gint           line)
++{
++	GList *l = fold->folds;
++
++	while (l != NULL)
++	{
++		Fold *item = l->data;
++		gint first;
++		gint last;
++
++		l = l->next;
++		get_hidden_lines (fold, item, &first, &last);
++
++		if (first <= line && line <= last)
++		{
++			remove_fold (fold, item);
++		}
++	}
++
++	apply_tags (fold);
++}
++
++static void
++reveal_mark (GeditViewFold *fold,
++	     GtkTextMark   *mark)
++{
++	GtkTextIter iter;
++
++	gtk_text_buffer_get_iter_at_mark (fold->buffer, &iter, mark);
++
++	if (is_hidden (fold, &iter))
++	{
++		reveal_line (fold, gtk_text_iter_get_line (&iter));
++	}
++}
++
++/*Moves the cursor out of lines that were just collapsed, to the end of the
++line that stands for them.*/
++static void
++move_cursor_out (GeditViewFold *fold)
++{
++	GtkTextIter insert;
++	GtkTextIter bound;
++
++	gtk_text_buffer_get_iter_at_mark (fold->buffer, &insert,
++					  gtk_text_buffer_get_insert (fold->buffer));
++	gtk_text_buffer_get_iter_at_mark (fold->buffer, &bound,
++					  gtk_text_buffer_get_selection_bound (fold->buffer));
++
++	if (!is_hidden (fold, &insert) && !is_hidden (fold, &bound))
++	{
++		return;
++	}
++
++	while (is_line_hidden (fold, gtk_text_iter_get_line (&insert)) &&
++	       gtk_text_iter_backward_line (&insert))
++	{
++		if (!gtk_text_iter_ends_line (&insert))
++		{
++			gtk_text_iter_forward_to_line_end (&insert);
++		}
++	}
++
++	gtk_text_buffer_place_cursor (fold->buffer, &insert);
++}
++
++/*Whether a fold is still good after an edit.
++
++The brackets that the fold began with decide, not the last scan, so an
++unfinished string that is being typed above does not expand anything. The first
++and the last line must be hidden already: a line typed next to the hidden ones
++would vanish otherwise.*/
++static gboolean
++is_intact (GeditViewFold *fold,
++	   const Fold    *item)
++{
++	gunichar open = get_mark_char (fold, item->open);
++	gunichar close = get_mark_char (fold, item->close);
++	gint first;
++	gint last;
++
++	get_hidden_lines (fold, item, &first, &last);
++
++	return first <= last &&
++	       is_line_hidden (fold, first) &&
++	       is_line_hidden (fold, last) &&
++	       (!item->bracket ||
++		(open == '{' && close == '}') ||
++		(open == '(' && close == ')') ||
++		(open == '[' && close == ']'));
++}
++
++static gboolean
++is_python (GeditViewFold *fold)
++{
++	GtkSourceLanguage *language = gtk_source_buffer_get_language (GTK_SOURCE_BUFFER (fold->buffer));
++	const gchar *id = language != NULL ? gtk_source_language_get_id (language) : NULL;
++
++	return g_strcmp0 (id, "python") == 0 || g_strcmp0 (id, "python3") == 0;
++}
++
++static GeditFoldScanFlags
++get_scan_flags (GeditViewFold *fold)
++{
++	/* Every line of a diff starts with a space, a sign or a letter, which is not
++	 * indentation.
++	 */
++	static const gchar * const not_indented[] = { "diff", "dpatch", NULL };
++
++	/* # starts a preprocessor line, which stands at the margin inside a block. */
++	static const gchar * const preprocessed[] = {
++		"c", "c-sharp", "chdr", "cpp", "cpphdr", "cuda", "glsl", "objc", "objj", "ooc", "opencl", "swift", NULL
++	};
++
++	GtkSourceLanguage *language;
++	const gchar *id;
++
++	language = gtk_source_buffer_get_language (GTK_SOURCE_BUFFER (fold->buffer));
++
++	if (language == NULL)
++	{
++		return GEDIT_FOLD_SCAN_DEFAULT;
++	}
++
++	id = gtk_source_language_get_id (language);
++
++	if (g_strv_contains (not_indented, id))
++	{
++		return GEDIT_FOLD_SCAN_DEFAULT;
++	}
++
++	if (is_python (fold))
++	{
++		return GEDIT_FOLD_SCAN_INDENT | GEDIT_FOLD_SCAN_PYTHON;
++	}
++
++	if (g_strcmp0 (id, "scheme") == 0)
++	{
++		return GEDIT_FOLD_SCAN_INDENT | GEDIT_FOLD_SCAN_LISP;
++	}
++
++	if (g_strcmp0 (id, "r") == 0)
++	{
++		return GEDIT_FOLD_SCAN_INDENT | GEDIT_FOLD_SCAN_BACKSLASH_CODE;
++	}
++
++	if (g_strv_contains (preprocessed, id))
++	{
++		return GEDIT_FOLD_SCAN_INDENT | GEDIT_FOLD_SCAN_HASH_LINES;
++	}
++
++	return GEDIT_FOLD_SCAN_INDENT;
++}
++
++/*Python has tab stops of its own. Elsewhere the lines that look indented are.*/
++static gint
++get_tab_width (GeditViewFold *fold)
++{
++	return is_python (fold) ? 8 : (gint) gtk_source_view_get_tab_width (GTK_SOURCE_VIEW (fold->view));
++}
++
++/*Returns the spans of a syntax class that the highlighting has found so far.
++
++GtkSourceView keeps a class in a tag of this name; its public functions look the
++tag up again at every call. The upstream library has no classes for folding, so
++the ordinary class stands in there.*/
++static GArray *
++get_class_spans (GeditViewFold *fold,
++		 const gchar   *fold_class_tag,
++		 const gchar   *class_tag)
++{
++	GtkTextTagTable *table = gtk_text_buffer_get_tag_table (fold->buffer);
++	GtkTextTag *tag = gtk_text_tag_table_lookup (table, fold_class_tag);
++
++	if (tag == NULL)
++	{
++		tag = gtk_text_tag_table_lookup (table, class_tag);
++	}
++
++	return get_tagged_spans (fold->buffer, tag);
++}
++
++static void
++scan (GeditViewFold *fold)
++{
++	gint64 start_time = g_get_monotonic_time ();
++	GtkTextIter start;
++	GtkTextIter end;
++	gchar *text;
++	GArray *comments;
++	GArray *strings;
++	GArray *regions;
++	gboolean changed;
++	GList *l;
++
++	if (fold->scan_id != 0)
++	{
++		g_source_remove (fold->scan_id);
++		fold->scan_id = 0;
++	}
++
++	gtk_text_buffer_get_bounds (fold->buffer, &start, &end);
++	text = gtk_text_iter_get_slice (&start, &end);
++	comments = get_class_spans (fold,
++				    "gtksourceview:fold-classes:comment",
++				    "gtksourceview:context-classes:comment");
++	strings = get_class_spans (fold,
++				   "gtksourceview:fold-classes:string",
++				   "gtksourceview:context-classes:string");
++
++	regions = _gedit_fold_scan (text, comments, strings, get_tab_width (fold), get_scan_flags (fold));
++
++	g_free (text);
++	g_clear_pointer (&comments, g_array_unref);
++	g_clear_pointer (&strings, g_array_unref);
++
++	changed = regions->len != fold->regions->len ||
++		  (regions->len > 0 &&
++		   memcmp (regions->data, fold->regions->data,
++			   regions->len * sizeof (GeditFoldRegion)) != 0);
++
++	g_array_free (fold->regions, TRUE);
++	fold->regions = regions;
++
++	l = fold->folds;
++	while (l != NULL)
++	{
++		Fold *item = l->data;
++
++		l = l->next;
++
++		if (!is_intact (fold, item))
++		{
++			remove_fold (fold, item);
++		}
++	}
++
++	apply_tags (fold);
++
++	if (changed)
++	{
++		gtk_source_gutter_renderer_queue_draw (fold->renderer);
++	}
++
++	fold->scan_time = g_get_monotonic_time () - start_time;
++}
++
++static gboolean
++scan_cb (gpointer user_data)
++{
++	GeditViewFold *fold = user_data;
++
++	fold->scan_id = 0;
++
++	/* resume() schedules a scan */
++	if (fold->suspended == 0)
++	{
++		scan (fold);
++	}
++
++	return G_SOURCE_REMOVE;
++}
++
++/*Scans soon: before the next redraw in a file of ordinary size, so that the
++chevrons move along with the lines.*/
++static void
++schedule_scan (GeditViewFold *fold)
++{
++	gint64 rest = fold->scan_time * SCAN_REST / 1000;
++
++	if (fold->scan_id != 0)
++	{
++		return;
++	}
++
++	fold->scan_id = g_timeout_add_full (GTK_PRIORITY_RESIZE,
++					    (guint) MIN (rest, SCAN_REST_MAX),
++					    scan_cb, fold, NULL);
++}
++
++/*Brings the regions up to date before a command uses them.*/
++static void
++ensure_scanned (GeditViewFold *fold)
++{
++	if (fold->scan_id != 0)
++	{
++		scan (fold);
++	}
++}
++
++static void
++toggle_line (GeditViewFold *fold,
++	     gint           line)
++{
++	const GeditFoldRegion *region;
++	Fold *item;
++
++	ensure_scanned (fold);
++	item = get_fold_at_line (fold, line);
++
++	if (item != NULL)
++	{
++		remove_fold (fold, item);
++		apply_tags (fold);
++		return;
++	}
++
++	region = get_region_at_line (fold, line);
++
++	if (region != NULL)
++	{
++		add_fold (fold, region);
++		apply_tags (fold);
++		move_cursor_out (fold);
++	}
++}
++
++/*Collapses the innermost region around the cursor that is still expanded, so
++that repeating the command works outward.*/
++void
++_gedit_view_fold_at_cursor (GeditViewFold *fold)
++{
++	const GeditFoldRegion *innermost = NULL;
++	gint line;
++	guint i;
++
++	ensure_scanned (fold);
++	line = get_mark_line (fold, gtk_text_buffer_get_insert (fold->buffer));
++
++	for (i = 0; i < fold->regions->len; i++)
++	{
++		const GeditFoldRegion *region = &g_array_index (fold->regions, GeditFoldRegion, i);
++		gint end_line = region->last_line + (region->close_offset != -1 ? 1 : 0);
++
++		if (region->start_line <= line && line <= end_line &&
++		    get_fold_at_line (fold, region->start_line) == NULL)
++		{
++			innermost = region;
++		}
++	}
++
++	if (innermost != NULL)
++	{
++		add_fold (fold, innermost);
++		apply_tags (fold);
++		move_cursor_out (fold);
++	}
++}
++
++/*Expands the fold whose first or last visible line has the cursor.*/
++void
++_gedit_view_unfold_at_cursor (GeditViewFold *fold)
++{
++	Fold *item;
++	gint line;
++	GList *l;
++
++	ensure_scanned (fold);
++	line = get_mark_line (fold, gtk_text_buffer_get_insert (fold->buffer));
++	item = get_fold_at_line (fold, line);
++
++	for (l = fold->folds; item == NULL && l != NULL; l = l->next)
++	{
++		Fold *other = l->data;
++
++		if (other->bracket && get_mark_line (fold, other->close) == line)
++		{
++			item = other;
++		}
++	}
++
++	if (item != NULL)
++	{
++		remove_fold (fold, item);
++		apply_tags (fold);
++	}
++}
++
++static void
++scroll_to_cursor (GeditViewFold *fold)
++{
++	gtk_text_view_scroll_mark_onscreen (fold->view, gtk_text_buffer_get_insert (fold->buffer));
++}
++
++void
++_gedit_view_fold_all (GeditViewFold *fold)
++{
++	GHashTable *folded;
++	GList *l;
++	guint i;
++
++	ensure_scanned (fold);
++	folded = g_hash_table_new (NULL, NULL);
++
++	for (l = fold->folds; l != NULL; l = l->next)
++	{
++		Fold *item = l->data;
++
++		g_hash_table_add (folded, GINT_TO_POINTER (get_mark_line (fold, item->open)));
++	}
++
++	for (i = 0; i < fold->regions->len; i++)
++	{
++		const GeditFoldRegion *region = &g_array_index (fold->regions, GeditFoldRegion, i);
++
++		if (!g_hash_table_contains (folded, GINT_TO_POINTER (region->start_line)))
++		{
++			add_fold (fold, region);
++		}
++	}
++
++	g_hash_table_unref (folded);
++	apply_tags (fold);
++	move_cursor_out (fold);
++	scroll_to_cursor (fold);
++}
++
++void
++_gedit_view_unfold_all (GeditViewFold *fold)
++{
++	while (fold->folds != NULL)
++	{
++		remove_fold (fold, fold->folds->data);
++	}
++
++	apply_tags (fold);
++	scroll_to_cursor (fold);
++}
++
++/*Makes all text visible until _gedit_view_fold_resume(), for an operation of
++GTK's that skips invisible text. Nothing is drawn in between, so nothing
++flickers. fold is NULL in a view that is being destroyed.*/
++void
++_gedit_view_fold_suspend (GeditViewFold *fold)
++{
++	GtkTextIter start;
++	GtkTextIter end;
++
++	if (fold == NULL)
++	{
++		return;
++	}
++
++	fold->suspended++;
++
++	if (fold->suspended == 1 && fold->folds != NULL)
++	{
++		gtk_text_buffer_get_bounds (fold->buffer, &start, &end);
++		gtk_text_buffer_remove_tag (fold->buffer, fold->tag, &start, &end);
++	}
++}
++
++void
++_gedit_view_fold_resume (GeditViewFold *fold)
++{
++	if (fold == NULL)
++	{
++		return;
++	}
++
++	g_return_if_fail (fold->suspended > 0);
++
++	fold->suspended--;
++
++	if (fold->suspended == 0 && fold->folds != NULL)
++	{
++		apply_tags (fold);
++		reveal_mark (fold, gtk_text_buffer_get_insert (fold->buffer));
++		schedule_scan (fold);
++	}
++}
++
++/*Gives the color of ordinary text. The style context cannot tell: in a view with
++a style scheme it answers with the color of the line numbers.*/
++static void
++get_text_color (GeditViewFold *fold,
++		GdkRGBA       *color)
++{
++	GtkStyleContext *context = gtk_widget_get_style_context (GTK_WIDGET (fold->view));
++	GtkSourceStyleScheme *scheme;
++	GtkSourceStyle *style = NULL;
++
++	scheme = gtk_source_buffer_get_style_scheme (GTK_SOURCE_BUFFER (fold->buffer));
++
++	if (scheme != NULL)
++	{
++		style = gtk_source_style_scheme_get_style (scheme, "text");
++	}
++
++	if (style != NULL && style->use_foreground_color)
++	{
++		*color = style->foreground_color;
++	}
++	else
++	{
++		gtk_style_context_get_color (context, gtk_style_context_get_state (context), color);
++	}
++}
++
++/*Gives the rectangle around the ellipsis after a collapsed line, in buffer
++coordinates.*/
++static void
++get_ellipsis_area (GeditViewFold *fold,
++		   gint           line,
++		   PangoLayout   *layout,
++		   GdkRectangle  *area)
++{
++	GtkTextIter iter;
++
++	gtk_text_buffer_get_iter_at_line (fold->buffer, &iter, line);
++
++	if (!gtk_text_iter_ends_line (&iter))
++	{
++		gtk_text_iter_forward_to_line_end (&iter);
++	}
++
++	gtk_text_view_get_iter_location (fold->view, &iter, area);
++	pango_layout_get_pixel_size (layout, &area->width, NULL);
++}
++
++static void
++draw_folds (GeditViewFold    *fold,
++	    GtkTextViewLayer  layer,
++	    cairo_t          *cr)
++{
++	GtkStyleContext *context = gtk_widget_get_style_context (GTK_WIDGET (fold->view));
++	PangoLayout *layout;
++	GdkRectangle visible;
++	GdkRGBA text_color;
++	GdkRGBA tint;
++	GList *l;
++
++	gtk_text_view_get_visible_rect (fold->view, &visible);
++	layout = gtk_widget_create_pango_layout (GTK_WIDGET (fold->view), ELLIPSIS);
++
++	get_text_color (fold, &text_color);
++
++	if (!gtk_style_context_lookup_color (context, "theme_selected_bg_color", &tint))
++	{
++		tint = text_color;
++	}
++	tint.alpha = TINT_ALPHA;
++
++	for (l = fold->folds; l != NULL; l = l->next)
++	{
++		Fold *item = l->data;
++		GtkTextIter iter;
++		gint y;
++		gint height;
++
++		gtk_text_buffer_get_iter_at_mark (fold->buffer, &iter, item->open);
++		gtk_text_view_get_line_yrange (fold->view, &iter, &y, &height);
++
++		if (y + height <= visible.y || visible.y + visible.height <= y || is_hidden (fold, &iter))
++		{
++			continue;
++		}
++
++		if (layer == GTK_TEXT_VIEW_LAYER_BELOW_TEXT)
++		{
++			gdk_cairo_set_source_rgba (cr, &tint);
++			cairo_rectangle (cr, visible.x, y, visible.width, height);
++			cairo_fill (cr);
++		}
++		else
++		{
++			GdkRectangle area;
++
++			get_ellipsis_area (fold, gtk_text_iter_get_line (&iter), layout, &area);
++			gdk_cairo_set_source_rgba (cr, &text_color);
++			cairo_move_to (cr, area.x, area.y);
++			pango_cairo_show_layout (cr, layout);
++		}
++	}
++
++	g_object_unref (layout);
++}
++
++void
++_gedit_view_fold_draw (GeditViewFold    *fold,
++		       GtkTextViewLayer  layer,
++		       cairo_t          *cr)
++{
++	if (fold != NULL && fold->folds != NULL &&
++	    (layer == GTK_TEXT_VIEW_LAYER_BELOW_TEXT || layer == GTK_TEXT_VIEW_LAYER_ABOVE_TEXT))
++	{
++		cairo_save (cr);
++		draw_folds (fold, layer, cr);
++		cairo_restore (cr);
++	}
++}
++
++/*Expands a fold when its ellipsis is clicked. Returns whether it was.*/
++gboolean
++_gedit_view_fold_button_press (GeditViewFold  *fold,
++			       GdkEventButton *event)
++{
++	PangoLayout *layout;
++	GdkRectangle area;
++	GtkTextIter iter;
++	gboolean clicked;
++	gint line;
++	gint x;
++	gint y;
++
++	if (fold == NULL || fold->folds == NULL ||
++	    event->type != GDK_BUTTON_PRESS ||
++	    event->button != GDK_BUTTON_PRIMARY ||
++	    event->window != gtk_text_view_get_window (fold->view, GTK_TEXT_WINDOW_TEXT))
++	{
++		return FALSE;
++	}
++
++	gtk_text_view_window_to_buffer_coords (fold->view, GTK_TEXT_WINDOW_TEXT,
++					       (gint) event->x, (gint) event->y, &x, &y);
++	gtk_text_view_get_line_at_y (fold->view, &iter, y, NULL);
++	line = gtk_text_iter_get_line (&iter);
++
++	if (get_fold_at_line (fold, line) == NULL)
++	{
++		return FALSE;
++	}
++
++	layout = gtk_widget_create_pango_layout (GTK_WIDGET (fold->view), ELLIPSIS);
++	get_ellipsis_area (fold, line, layout, &area);
++	g_object_unref (layout);
++
++	clicked = area.x <= x && x < area.x + area.width &&
++		  area.y <= y && y < area.y + area.height;
++
++	if (clicked)
++	{
++		toggle_line (fold, line);
++	}
++
++	return clicked;
++}
++
++static void
++mark_set_cb (GtkTextBuffer *buffer,
++	     GtkTextIter   *location,
++	     GtkTextMark   *mark,
++	     GeditViewFold *fold)
++{
++	if (fold->folds == NULL ||
++	    (mark != gtk_text_buffer_get_insert (buffer) &&
++	     mark != gtk_text_buffer_get_selection_bound (buffer)))
++	{
++		return;
++	}
++
++	/* A search, Go to Line or undo went into collapsed text. */
++	reveal_mark (fold, mark);
++	update_primary (fold);
++}
++
++/*Runs before the text goes: a fold whose bracket is deleted ends here, or its
++marks would slide onto whatever comes next.*/
++static void
++delete_range_cb (GtkTextBuffer *buffer,
++		 GtkTextIter   *start,
++		 GtkTextIter   *end,
++		 GeditViewFold *fold)
++{
++	GList *l = fold->folds;
++
++	while (l != NULL)
++	{
++		Fold *item = l->data;
++		GtkTextIter open;
++		GtkTextIter close;
++
++		l = l->next;
++		gtk_text_buffer_get_iter_at_mark (buffer, &open, item->open);
++		gtk_text_buffer_get_iter_at_mark (buffer, &close, item->close);
++
++		if (gtk_text_iter_in_range (&open, start, end) ||
++		    (item->bracket && gtk_text_iter_in_range (&close, start, end)))
++		{
++			remove_fold (fold, item);
++			fold->tags_stale = TRUE;
++		}
++	}
++}
++
++static void
++changed_cb (GtkTextBuffer *buffer,
++	    GeditViewFold *fold)
++{
++	if (fold->tags_stale)
++	{
++		apply_tags (fold);
++	}
++
++	if (fold->folds != NULL)
++	{
++		/* Deleting the end of a line can pull the cursor into collapsed text. */
++		reveal_mark (fold, gtk_text_buffer_get_insert (buffer));
++	}
++
++	schedule_scan (fold);
++}
++
++static void
++renderer_draw (GtkSourceGutterRenderer      *renderer,
++	       cairo_t                      *cr,
++	       GdkRectangle                 *background_area,
++	       GdkRectangle                 *cell_area,
++	       GtkTextIter                  *start,
++	       GtkTextIter                  *end,
++	       GtkSourceGutterRendererState  state)
++{
++	GeditViewFold *fold = ((GeditFoldRenderer *) renderer)->fold;
++	GdkRectangle location;
++	GdkRGBA color;
++	gboolean folded;
++	gdouble x;
++	gdouble y;
++	gint line;
++
++	GTK_SOURCE_GUTTER_RENDERER_CLASS (gedit_fold_renderer_parent_class)->draw (renderer, cr,
++										   background_area,
++										   cell_area,
++										   start, end, state);
++
++	if (fold == NULL || cell_area->height <= 0)
++	{
++		return;
++	}
++
++	line = gtk_text_iter_get_line (start);
++	folded = get_fold_at_line (fold, line) != NULL;
++
++	if (!folded && get_region_at_line (fold, line) == NULL)
++	{
++		return;
++	}
++
++	get_text_color (fold, &color);
++
++	if (!folded && (state & GTK_SOURCE_GUTTER_RENDERER_STATE_PRELIT) == 0)
++	{
++		color.alpha *= EXPANDED_ALPHA;
++	}
++
++	/* The first row of a line that wraps. */
++	gtk_text_view_get_iter_location (fold->view, start, &location);
++	x = floor (cell_area->x + cell_area->width / 2.0) + 0.5;
++	y = floor (cell_area->y + MIN (location.height, cell_area->height) / 2.0) + 0.5;
++
++	cairo_save (cr);
++	gdk_cairo_set_source_rgba (cr, &color);
++	cairo_set_line_width (cr, 1.5);
++	cairo_set_line_cap (cr, CAIRO_LINE_CAP_ROUND);
++	cairo_set_line_join (cr, CAIRO_LINE_JOIN_ROUND);
++
++	if (folded)
++	{
++		cairo_move_to (cr, x - CHEVRON_SIZE / 2, y - CHEVRON_SIZE);
++		cairo_line_to (cr, x + CHEVRON_SIZE / 2, y);
++		cairo_line_to (cr, x - CHEVRON_SIZE / 2, y + CHEVRON_SIZE);
++	}
++	else
++	{
++		cairo_move_to (cr, x - CHEVRON_SIZE, y - CHEVRON_SIZE / 2);
++		cairo_line_to (cr, x, y + CHEVRON_SIZE / 2);
++		cairo_line_to (cr, x + CHEVRON_SIZE, y - CHEVRON_SIZE / 2);
++	}
++
++	cairo_stroke (cr);
++	cairo_restore (cr);
++}
++
++static gboolean
++renderer_query_activatable (GtkSourceGutterRenderer *renderer,
++			    GtkTextIter             *iter,
++			    GdkRectangle            *area,
++			    GdkEvent                *event)
++{
++	GeditViewFold *fold = ((GeditFoldRenderer *) renderer)->fold;
++	gint line = gtk_text_iter_get_line (iter);
++
++	return fold != NULL &&
++	       (get_fold_at_line (fold, line) != NULL ||
++		get_region_at_line (fold, line) != NULL);
++}
++
++static void
++renderer_activate (GtkSourceGutterRenderer *renderer,
++		   GtkTextIter             *iter,
++		   GdkRectangle            *area,
++		   GdkEvent                *event)
++{
++	GeditViewFold *fold = ((GeditFoldRenderer *) renderer)->fold;
++
++	if (fold != NULL &&
++	    event->type == GDK_BUTTON_PRESS &&
++	    event->button.button == GDK_BUTTON_PRIMARY)
++	{
++		toggle_line (fold, gtk_text_iter_get_line (iter));
++	}
++}
++
++static void
++gedit_fold_renderer_class_init (GeditFoldRendererClass *klass)
++{
++	GtkSourceGutterRendererClass *renderer_class = GTK_SOURCE_GUTTER_RENDERER_CLASS (klass);
++
++	renderer_class->draw = renderer_draw;
++	renderer_class->query_activatable = renderer_query_activatable;
++	renderer_class->activate = renderer_activate;
++}
++
++static void
++gedit_fold_renderer_init (GeditFoldRenderer *renderer)
++{
++}
++
++/*Adds folding to view and its current buffer. Free it before the view gets
++another buffer.*/
++GeditViewFold *
++_gedit_view_fold_new (GtkSourceView *view)
++{
++	GeditViewFold *fold = g_new0 (GeditViewFold, 1);
++	GtkSourceGutter *gutter;
++
++	fold->view = GTK_TEXT_VIEW (view);
++	fold->buffer = g_object_ref (gtk_text_view_get_buffer (fold->view));
++	fold->regions = g_array_new (FALSE, FALSE, sizeof (GeditFoldRegion));
++	fold->tag = gtk_text_buffer_create_tag (fold->buffer, NULL, "invisible", TRUE, NULL);
++
++	fold->renderer = g_object_ref_sink (g_object_new (gedit_fold_renderer_get_type (),
++							  "size", GUTTER_WIDTH,
++							  NULL));
++	((GeditFoldRenderer *) fold->renderer)->fold = fold;
++
++	gutter = gtk_source_view_get_gutter (view, GTK_TEXT_WINDOW_LEFT);
++	gtk_source_gutter_insert (gutter, fold->renderer,
++				  GTK_SOURCE_VIEW_GUTTER_POSITION_MARKS + 10); // right of marks and line numbers
++
++	g_signal_connect_after (fold->buffer, "mark-set", G_CALLBACK (mark_set_cb), fold);
++	g_signal_connect (fold->buffer, "delete-range", G_CALLBACK (delete_range_cb), fold);
++	g_signal_connect (fold->buffer, "changed", G_CALLBACK (changed_cb), fold);
++	g_signal_connect_swapped (fold->buffer, "highlight-updated", G_CALLBACK (schedule_scan), fold);
++	g_signal_connect_swapped (fold->buffer, "notify::language", G_CALLBACK (schedule_scan), fold);
++	g_signal_connect_swapped (fold->view, "notify::tab-width", G_CALLBACK (schedule_scan), fold);
++
++	schedule_scan (fold);
++
++	return fold;
++}
++
++void
++_gedit_view_fold_free (GeditViewFold *fold)
++{
++	if (fold == NULL)
++	{
++		return;
++	}
++
++	if (fold->scan_id != 0)
++	{
++		g_source_remove (fold->scan_id);
++	}
++
++	g_signal_handlers_disconnect_by_data (fold->buffer, fold);
++	g_signal_handlers_disconnect_by_data (fold->view, fold);
++
++	while (fold->folds != NULL)
++	{
++		remove_fold (fold, fold->folds->data);
++	}
++
++	gtk_text_tag_table_remove (gtk_text_buffer_get_tag_table (fold->buffer), fold->tag);
++
++	((GeditFoldRenderer *) fold->renderer)->fold = NULL;
++	gtk_source_gutter_remove (gtk_source_view_get_gutter (GTK_SOURCE_VIEW (fold->view), GTK_TEXT_WINDOW_LEFT),
++				  fold->renderer);
++	g_object_unref (fold->renderer);
++
++	g_array_free (fold->regions, TRUE);
++	g_object_unref (fold->buffer);
++	g_free (fold);
++}
++
++/* ex:set ts=8 noet: */
+--- a/gedit/gedit-view-fold.h
++++ b/gedit/gedit-view-fold.h
+@@ -0,0 +1,56 @@
++/*
++ * This file is part of gedit
++ *
++ * Local change, not upstream: debian/patches/0001-code-folding.patch
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program; if not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef GEDIT_VIEW_FOLD_H
++#define GEDIT_VIEW_FOLD_H
++
++#include <gtksourceview/gtksource.h>
++
++G_BEGIN_DECLS
++
++typedef struct _GeditViewFold GeditViewFold;
++
++GeditViewFold *	_gedit_view_fold_new		(GtkSourceView *view);
++
++void		_gedit_view_fold_free		(GeditViewFold *fold);
++
++void		_gedit_view_fold_at_cursor	(GeditViewFold *fold);
++
++void		_gedit_view_unfold_at_cursor	(GeditViewFold *fold);
++
++void		_gedit_view_fold_all		(GeditViewFold *fold);
++
++void		_gedit_view_unfold_all		(GeditViewFold *fold);
++
++void		_gedit_view_fold_suspend	(GeditViewFold *fold);
++
++void		_gedit_view_fold_resume		(GeditViewFold *fold);
++
++void		_gedit_view_fold_draw		(GeditViewFold    *fold,
++						 GtkTextViewLayer  layer,
++						 cairo_t          *cr);
++
++gboolean	_gedit_view_fold_button_press	(GeditViewFold  *fold,
++						 GdkEventButton *event);
++
++G_END_DECLS
++
++#endif /* GEDIT_VIEW_FOLD_H */
++
++/* ex:set ts=8 noet: */
+--- a/gedit/gedit-view-private.h
++++ b/gedit/gedit-view-private.h
+@@ -0,0 +1,34 @@
++/*
++ * This file is part of gedit
++ *
++ * Local change, not upstream: debian/patches/0001-code-folding.patch
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program; if not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef GEDIT_VIEW_PRIVATE_H
++#define GEDIT_VIEW_PRIVATE_H
++
++#include "gedit-view.h"
++#include "gedit-view-fold.h"
++
++G_BEGIN_DECLS
++
++GeditViewFold *	_gedit_view_get_fold	(GeditView *view);
++
++G_END_DECLS
++
++#endif /* GEDIT_VIEW_PRIVATE_H */
++
++/* ex:set ts=8 noet: */
+--- a/gedit/gedit-window.c
++++ b/gedit/gedit-window.c
+@@ -2250,6 +2250,10 @@
+ 	{ "delete", _gedit_cmd_edit_delete },
+ 	{ "select-all", _gedit_cmd_edit_select_all },
+ 	{ "highlight-mode", _gedit_cmd_view_highlight_mode },
++	{ "fold", _gedit_cmd_view_fold },
++	{ "unfold", _gedit_cmd_view_unfold },
++	{ "fold-all", _gedit_cmd_view_fold_all },
++	{ "unfold-all", _gedit_cmd_view_unfold_all },
+ 	{ "overwrite-mode", NULL, NULL, "false", _gedit_cmd_edit_overwrite_mode }
+ };
+ 
+--- a/gedit/meson.build
++++ b/gedit/meson.build
+@@ -53,6 +53,7 @@
+   'gedit-file-chooser-open-dialog.h',
+   'gedit-file-chooser-open.h',
+   'gedit-file-chooser-open-native.h',
++  'gedit-fold-scan.h',
+   'gedit-header-bar.h',
+   'gedit-history-entry.h',
+   'gedit-io-error-info-bar.h',
+@@ -69,7 +70,9 @@
+   'gedit-settings.h',
+   'gedit-side-panel.h',
+   'gedit-tab-label.h',
++  'gedit-view-fold.h',
+   'gedit-view-frame.h',
++  'gedit-view-private.h',
+   'gedit-window-private.h',
+   'gedit-window-titles.h',
+ ]
+@@ -94,6 +97,7 @@
+   'gedit-file-chooser-open.c',
+   'gedit-file-chooser-open-dialog.c',
+   'gedit-file-chooser-open-native.c',
++  'gedit-fold-scan.c',
+   'gedit-header-bar.c',
+   'gedit-history-entry.c',
+   'gedit-io-error-info-bar.c',
+@@ -109,6 +113,7 @@
+   'gedit-settings.c',
+   'gedit-side-panel.c',
+   'gedit-tab-label.c',
++  'gedit-view-fold.c',
+   'gedit-view-frame.c',
+   'gedit-window-titles.c',
+ ]
+--- a/gedit/resources/gtk/help-overlay.ui
++++ b/gedit/resources/gtk/help-overlay.ui
+@@ -261,6 +261,34 @@
+             <child>
+               <object class="GtkShortcutsShortcut">
+                 <property name="visible">1</property>
++                <property name="action-name">win.fold</property>
++                <property name="title" translatable="yes" context="shortcut window">Collapse the lines between brackets</property>
++              </object>
++            </child>
++            <child>
++              <object class="GtkShortcutsShortcut">
++                <property name="visible">1</property>
++                <property name="action-name">win.unfold</property>
++                <property name="title" translatable="yes" context="shortcut window">Expand collapsed lines</property>
++              </object>
++            </child>
++            <child>
++              <object class="GtkShortcutsShortcut">
++                <property name="visible">1</property>
++                <property name="action-name">win.fold-all</property>
++                <property name="title" translatable="yes" context="shortcut window">Collapse all</property>
++              </object>
++            </child>
++            <child>
++              <object class="GtkShortcutsShortcut">
++                <property name="visible">1</property>
++                <property name="action-name">win.unfold-all</property>
++                <property name="title" translatable="yes" context="shortcut window">Expand all</property>
++              </object>
++            </child>
++            <child>
++              <object class="GtkShortcutsShortcut">
++                <property name="visible">1</property>
+                 <property name="accelerator">Home</property>
+                 <property name="title" translatable="yes" context="shortcut window">Move to the beginning of the current line</property>
+               </object>
+--- a/gedit/resources/gtk/menus-common.ui
++++ b/gedit/resources/gtk/menus-common.ui
+@@ -232,6 +232,29 @@
+           </item>
+         </section>
+         <section>
++          <attribute name="id">view-section-fold</attribute>
++          <item>
++            <attribute name="label" translatable="yes">_Collapse</attribute>
++            <attribute name="action">win.fold</attribute>
++            <attribute name="accel">&lt;Primary&gt;braceleft</attribute>
++          </item>
++          <item>
++            <attribute name="label" translatable="yes">_Expand</attribute>
++            <attribute name="action">win.unfold</attribute>
++            <attribute name="accel">&lt;Primary&gt;braceright</attribute>
++          </item>
++          <item>
++            <attribute name="label" translatable="yes">Collapse _All</attribute>
++            <attribute name="action">win.fold-all</attribute>
++            <attribute name="accel">&lt;Primary&gt;&lt;Alt&gt;bracketleft</attribute>
++          </item>
++          <item>
++            <attribute name="label" translatable="yes">E_xpand All</attribute>
++            <attribute name="action">win.unfold-all</attribute>
++            <attribute name="accel">&lt;Primary&gt;&lt;Alt&gt;bracketright</attribute>
++          </item>
++        </section>
++        <section>
+           <attribute name="id">view-section-2</attribute>
+           <item>
+             <attribute name="label" translatable="yes">_Highlight Mode…</attribute>
+--- a/gedit/resources/gtk/menus-traditional.ui
++++ b/gedit/resources/gtk/menus-traditional.ui
+@@ -82,6 +82,25 @@
+           <attribute name="id">view-section-1</attribute>
+         </section>
+         <section>
++          <attribute name="id">view-section-fold</attribute>
++          <item>
++            <attribute name="label" translatable="yes">_Collapse</attribute>
++            <attribute name="action">win.fold</attribute>
++          </item>
++          <item>
++            <attribute name="label" translatable="yes">_Expand</attribute>
++            <attribute name="action">win.unfold</attribute>
++          </item>
++          <item>
++            <attribute name="label" translatable="yes">Collapse _All</attribute>
++            <attribute name="action">win.fold-all</attribute>
++          </item>
++          <item>
++            <attribute name="label" translatable="yes">E_xpand All</attribute>
++            <attribute name="action">win.unfold-all</attribute>
++          </item>
++        </section>
++        <section>
+           <attribute name="id">view-section-2</attribute>
+           <item>
+             <attribute name="label" translatable="yes">_Highlight Mode…</attribute>
+--- a/gedit/resources/gtk/menus.ui
++++ b/gedit/resources/gtk/menus.ui
+@@ -86,6 +86,25 @@
+           <attribute name="id">view-section-1</attribute>
+         </section>
+         <section>
++          <attribute name="id">view-section-fold</attribute>
++          <item>
++            <attribute name="label" translatable="yes">_Collapse</attribute>
++            <attribute name="action">win.fold</attribute>
++          </item>
++          <item>
++            <attribute name="label" translatable="yes">_Expand</attribute>
++            <attribute name="action">win.unfold</attribute>
++          </item>
++          <item>
++            <attribute name="label" translatable="yes">Collapse _All</attribute>
++            <attribute name="action">win.fold-all</attribute>
++          </item>
++          <item>
++            <attribute name="label" translatable="yes">E_xpand All</attribute>
++            <attribute name="action">win.unfold-all</attribute>
++          </item>
++        </section>
++        <section>
+           <attribute name="id">view-section-2</attribute>
+           <item>
+             <attribute name="label" translatable="yes">_Highlight Mode…</attribute>

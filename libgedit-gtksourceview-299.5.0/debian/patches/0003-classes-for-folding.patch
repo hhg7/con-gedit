@@ -1,0 +1,155 @@
+Description: Mark comments and strings for gedit's code folding
+Author: David E. Condon <dcondon@uidaho.edu>
+Forwarded: no
+Last-Update: 2026-12-29
+---
+--- a/data/language-specs/default-language-specs/sh.lang
++++ b/data/language-specs/default-language-specs/sh.lang
+@@ -122,7 +122,10 @@
+       <keyword>\b[0-9]+&lt;&lt;</keyword>
+     </context>
+ 
+-    <context id="here-doc">
++    <!-- Local change, not upstream (debian/patches/0003-classes-for-folding.patch):
++         the class, because this text is neither indented nor bracketed as the
++         script around it is. -->
++    <context id="here-doc" class="string">
+       <start extended="true" dupnames="true">
+         # (?&lt;!&lt;) and [^\s&lt;] are for not matching
+         # here-word (&lt;&lt;&lt;)
+--- a/gtksourceview/gtksourcecontextengine.c
++++ b/gtksourceview/gtksourcecontextengine.c
+@@ -972,14 +972,15 @@
+ }
+ 
+ static GtkTextTag *
+-get_context_class_tag (GtkSourceContextEngine *ce,
+-		       gchar const            *name)
++get_class_tag (GtkSourceContextEngine *ce,
++	       gchar const            *prefix,
++	       gchar const            *name)
+ {
+ 	gchar *tag_name;
+ 	GtkTextTagTable *tag_table;
+ 	GtkTextTag *tag;
+ 
+-	tag_name = g_strdup_printf ("gtksourceview:context-classes:%s", name);
++	tag_name = g_strconcat (prefix, name, NULL);
+ 
+ 	tag_table = gtk_text_buffer_get_tag_table (ce->priv->buffer);
+ 	tag = gtk_text_tag_table_lookup (tag_table, tag_name);
+@@ -997,6 +998,13 @@
+ 	return tag;
+ }
+ 
++static GtkTextTag *
++get_context_class_tag (GtkSourceContextEngine *ce,
++		       gchar const            *name)
++{
++	return get_class_tag (ce, "gtksourceview:context-classes:", name);
++}
++
+ static GSList *
+ extend_context_classes (GtkSourceContextEngine *ce,
+ 			GSList                 *definitions)
+@@ -1036,6 +1044,70 @@
+ 	return context->subpattern_context_classes[sp_def->index];
+ }
+ 
++/* Whether style_id is target, or falls back to it. */
++static gboolean
++style_maps_to (GtkSourceContextEngine *ce,
++	       const gchar            *style_id,
++	       const gchar            *target)
++{
++	gint depth;
++
++	for (depth = 0; style_id != NULL && depth <= MAX_STYLE_DEPENDENCY_DEPTH; depth++)
++	{
++		if (strcmp (style_id, target) == 0)
++		{
++			return TRUE;
++		}
++
++		style_id = gtk_source_language_get_style_fallback (ce->priv->ctx_data->lang, style_id);
++	}
++
++	return FALSE;
++}
++
++/* Local change, not upstream (debian/patches/0003-classes-for-folding.patch):
++ * marks comments and strings for gedit's code folding, with classes of their
++ * own. The prefix of their tags differs from that of context classes, which
++ * keeps them out of gtk_source_buffer_get_context_classes_at_iter().
++ *
++ * The classes "comment" and "string" are not enough, because several language
++ * definitions style their comments or strings without giving them the class:
++ * latex.lang for comments, perl.lang for strings, regular expressions and POD.
++ * A context gets the new class if it has the old one or the style. The old
++ * classes stay as they are, since bracket matching depends on them.
++ */
++static GSList *
++add_fold_class (GtkSourceContextEngine *ce,
++		Context                *context,
++		GSList                 *context_classes,
++		const gchar            *class_name,
++		const gchar            *style_id)
++{
++	const gchar *prefix = "gtksourceview:fold-classes:";
++	GSList *item;
++
++	for (item = context->definition->context_classes; item != NULL; item = item->next)
++	{
++		GtkSourceContextClass *cclass = item->data;
++
++		if (strcmp (cclass->name, class_name) == 0)
++		{
++			return g_slist_append (context_classes,
++					       context_class_tag_new (get_class_tag (ce, prefix, class_name),
++								      cclass->enabled));
++		}
++	}
++
++	if (style_maps_to (ce, context->style, style_id))
++	{
++		return g_slist_append (context_classes,
++				       context_class_tag_new (get_class_tag (ce, prefix, class_name),
++							      TRUE));
++	}
++
++	return context_classes;
++}
++
+ static GSList *
+ get_context_classes (GtkSourceContextEngine *ce,
+ 		     Context                *context)
+@@ -1045,6 +1117,10 @@
+ 		context->context_classes =
+ 				extend_context_classes (ce,
+ 		                                        context->definition->context_classes);
++		context->context_classes = add_fold_class (ce, context, context->context_classes,
++							   "comment", "def:comment");
++		context->context_classes = add_fold_class (ce, context, context->context_classes,
++							   "string", "def:string");
+ 	}
+ 
+ 	return context->context_classes;
+@@ -1180,13 +1256,13 @@
+ #ifdef ENABLE_PROFILE
+ 	GTimer *timer;
+ #endif
++	/* Local change, not upstream (debian/patches/0003-classes-for-folding.patch):
++	 * upstream leaves out a newline just before end. The text is analyzed
++	 * in batches, so a string over several lines ended up as two strings
++	 * when a batch ended inside it.
++	 */
+ 	GtkTextIter realend = *end;
+ 
+-	if (gtk_text_iter_starts_line (&realend))
+-	{
+-		gtk_text_iter_backward_char (&realend);
+-	}
+-
+ 	if (gtk_text_iter_compare (start, &realend) >= 0)
+ 	{
+ 		return;

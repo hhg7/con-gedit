@@ -1,0 +1,71 @@
+Description: Search and replace in invisible text
+ gedit hides the lines of a collapsed block.
+Author: David E. Condon <dcondon@uidaho.edu>
+Forwarded: no
+Last-Update: 2026-12-29
+---
+--- a/gtksourceview/gtksourcesearchcontext.c
++++ b/gtksourceview/gtksourcesearchcontext.c
+@@ -552,7 +552,13 @@
+ static GtkTextSearchFlags
+ get_text_search_flags (GtkSourceSearchContext *search)
+ {
+-	GtkTextSearchFlags flags = GTK_TEXT_SEARCH_TEXT_ONLY | GTK_TEXT_SEARCH_VISIBLE_ONLY;
++	/* Local change, not upstream (debian/patches/0001-search-invisible-text.patch):
++	 * invisible text is searched too, here and in the regex functions
++	 * below. gedit hides the lines of a collapsed block, and searching or
++	 * replacing must not pass over them. The regex functions also took
++	 * positions in the visible text for positions in the buffer.
++	 */
++	GtkTextSearchFlags flags = GTK_TEXT_SEARCH_TEXT_ONLY;
+ 
+ 	if (!gtk_source_search_settings_get_case_sensitive (search->priv->settings))
+ 	{
+@@ -583,7 +589,7 @@
+ 		}
+ 	}
+ 
+-	text = gtk_text_iter_get_visible_text (real_start, start);
++	text = gtk_text_iter_get_text (real_start, start);
+ 	*start_pos = strlen (text);
+ 
+ 	g_free (text);
+@@ -722,7 +728,7 @@
+ 		GtkTextIter m_end;
+ 
+ 		match_options = regex_search_get_match_options (&real_start, &end);
+-		subject = gtk_text_iter_get_visible_text (&real_start, &end);
++		subject = gtk_text_iter_get_text (&real_start, &end);
+ 		subject_length = strlen (subject);
+ 
+ 		g_regex_match_full (search->priv->regex,
+@@ -1850,7 +1856,7 @@
+ 		});
+ 	}
+ 
+-	subject = gtk_text_iter_get_visible_text (&real_start, segment_end);
++	subject = gtk_text_iter_get_text (&real_start, segment_end);
+ 	subject_length = strlen (subject);
+ 
+ 	DEBUG ({
+@@ -1884,7 +1890,7 @@
+ 					   &match_end);
+ 
+ 		DEBUG ({
+-			 gchar *match_text = gtk_text_iter_get_visible_text (&match_start, &match_end);
++			 gchar *match_text = gtk_text_iter_get_text (&match_start, &match_end);
+ 			 gchar *match_escaped = gtk_source_utils_escape_search_text (match_text);
+ 			 g_print ("match found (escaped): %s\n", match_escaped);
+ 			 g_free (match_text);
+@@ -3565,9 +3571,9 @@
+ 	g_assert (gtk_text_iter_equal (match_start, &match_start_check));
+ 	g_assert (gtk_text_iter_equal (match_end, &match_end_check));
+ 
+-	subject = gtk_text_iter_get_visible_text (&real_start, &real_end);
++	subject = gtk_text_iter_get_text (&real_start, &real_end);
+ 
+-	suffix = gtk_text_iter_get_visible_text (match_end, &real_end);
++	suffix = gtk_text_iter_get_text (match_end, &real_end);
+ 	if (suffix == NULL)
+ 	{
+ 		suffix = g_strdup ("");

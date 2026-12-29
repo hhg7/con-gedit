@@ -1,0 +1,4 @@
+Version: 5
+Template: GitLab
+Dist: https://gitlab.gnome.org/World/gedit/@PACKAGE@
+Matching-Pattern: ([\d.]+\.?(?:beta|rc)?[\d.]*)

@@ -1,0 +1,6 @@
+[Plugin]
+Loader=python3
+Module=foldtest
+IAge=3
+Name=Fold test
+Description=Drives gedit for the folding tests

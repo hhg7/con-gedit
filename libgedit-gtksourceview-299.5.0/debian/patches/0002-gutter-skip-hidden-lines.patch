@@ -1,0 +1,41 @@
+Description: Do not draw the gutter for hidden lines
+Author: David E. Condon <dcondon@uidaho.edu>
+Forwarded: no
+Last-Update: 2026-12-29
+---
+--- a/gtksourceview/gtksourcegutter.c
++++ b/gtksourceview/gtksourcegutter.c
+@@ -751,6 +751,16 @@
+ 
+ 		gtk_text_view_get_line_yrange (text_view, &iter, &y, &height);
+ 
++		/* Local change, not upstream (debian/patches/0002-gutter-skip-hidden-lines.patch):
++		 * a hidden line has no height and nothing to draw. Without this,
++		 * every redraw lays out the numbers of all lines in a collapsed block.
++		 */
++		if (height == 0)
++		{
++			gtk_text_iter_forward_line (&iter);
++			continue;
++		}
++
+ 		g_array_append_val (info->buffer_coords, y);
+ 		g_array_append_val (info->line_heights, height);
+ 
+@@ -996,6 +1006,8 @@
+ 		gint renderer_num;
+ 		GList *l;
+ 
++		/* The lines are not consecutive when some are hidden. */
++		gtk_text_iter_set_line (&start, g_array_index (info->line_numbers, gint, i));
+ 		end = start;
+ 
+ 		if (!gtk_text_iter_ends_line (&end))
+@@ -1109,7 +1121,6 @@
+ 		}
+ 
+ 		i++;
+-		gtk_text_iter_forward_line (&start);
+ 	}
+ }
+ 
